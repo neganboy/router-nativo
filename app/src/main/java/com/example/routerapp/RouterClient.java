@@ -164,7 +164,12 @@ public class RouterClient {
             c = (HttpURLConnection) url.openConnection();
             c.setConnectTimeout(TIMEOUT_MS);
             c.setReadTimeout(TIMEOUT_MS);
-            c.setInstanceFollowRedirects(true);
+            // NO seguir redirecciones: igual que curl/wget/nc en lib.sh de
+            // MaxG Router. Si login.cgi responde 302 con Set-Cookie: sid=...,
+            // seguirla pierde la cookie de la respuesta intermedia y la
+            // página final (login, sin sesión) hace creer que el módem
+            // rechazó las credenciales.
+            c.setInstanceFollowRedirects(false);
             c.setRequestMethod(method);
             c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) RouterNativo/1.1");
             c.setRequestProperty("Accept", "text/html,application/json,*/*");
@@ -427,14 +432,18 @@ public class RouterClient {
         }
         Result<String> tok = getToken();
         if (!tok.ok) return Result.fail("No se pudo pedir el token al módem: " + tok.error);
+        // El base64 va codificado como formulario: puede traer '+' y '/',
+        // y un '+' sin codificar el módem lo lee como espacio.
         String body = "UserName=" + enc(user)
-                + "&PassWord=" + Base64.encodeToString(
-                        pass.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP)
-                + "&Language=spanish&x.X_HW_Token=" + tok.data;
+                + "&PassWord=" + enc(Base64.encodeToString(
+                        pass.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP))
+                + "&Language=spanish&x.X_HW_Token=" + enc(tok.data);
         Resp r = request(LOGIN_CGI, "POST", body, "application/x-www-form-urlencoded");
         if (r.code == -1) return Result.fail("Sin respuesta del módem al entrar (login.cgi).");
         if (cookie == null || !cookie.toLowerCase().startsWith("sid=")) {
-            return Result.fail("El módem no entregó sesión. Respuesta: " + preview(r.body, 200));
+            return Result.fail("El módem no entregó sesión (HTTP " + r.code
+                    + (r.location != null ? ", redirige a " + r.location : "")
+                    + "). Respuesta: " + preview(r.body, 200));
         }
         Resp check = request(INDEX_PAGE, "GET", null, null);
         if (check.code != -1 && loggedIn(check.body)) return Result.ok(true);
