@@ -11,3 +11,6 @@ local.properties
 debug.keystore.b64
 # SO
 .DS_Store
+
+# Salida local de builds (APKs descargados de CI)
+out/
