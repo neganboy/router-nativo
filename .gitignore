@@ -1,0 +1,13 @@
+# Gradle
+.gradle/
+build/
+# Android Studio
+local.properties
+*.iml
+.idea/
+# Keystores / secrets: nunca se suben
+*.keystore
+*.jks
+debug.keystore.b64
+# SO
+.DS_Store

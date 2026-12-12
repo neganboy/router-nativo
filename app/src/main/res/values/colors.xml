@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Diseño neumórfico turquesa (referencia smart-home) -->
+    <color name="bg_top">#8DF4E4</color>
+    <color name="bg_bottom">#6EC4F7</color>
+    <color name="bg">#F1F0F0</color>
+    <color name="panel_stroke">#D9FFFFFF</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_elevated">#FFFFFF</color>
+    <color name="border">#E8E7E7</color>
+    <color name="primary">#12A8C4</color>
+    <color name="primary_dark">#0B8BA6</color>
+    <color name="primary_container">#D8F6FA</color>
+    <color name="accent">#5FDCEE</color>
+    <color name="cyan">#6FDDEE</color>
+    <color name="cyan_soft">#DDF7FB</color>
+    <color name="cyan_deep">#4FC9E6</color>
+    <color name="sidebar_top">#6CC9F8</color>
+    <color name="sidebar_bottom">#8AF2E1</color>
+    <color name="on_cyan">#0A4A5C</color>
+    <color name="text_primary">#15181C</color>
+    <color name="text_secondary">#7B8087</color>
+    <color name="icon_dark">#3B4048</color>
+    <color name="chip_off">#E4E2E1</color>
+    <color name="pill_grey">#E2E1E1</color>
+    <color name="track_off">#DADDE1</color>
+    <color name="green">#1FC9A3</color>
+    <color name="green_soft">#DDF8F1</color>
+    <color name="green_text">#0E9A7A</color>
+    <color name="red">#FF6B7F</color>
+    <color name="red_soft">#FFE6EA</color>
+    <color name="red_text">#E0455B</color>
+    <color name="amber">#C9780A</color>
+    <color name="amber_soft">#FFF1DC</color>
+    <color name="chip_bg">#EEF0F2</color>
+</resources>
