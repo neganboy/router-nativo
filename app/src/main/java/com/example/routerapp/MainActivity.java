@@ -58,7 +58,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Router Nativo: control nativo del FiberHome HG6145F por HTTP, sin WebView.
+ * Router Nativo: control nativo del Huawei HG8145V5V3 por HTTP, sin WebView.
  * Pestañas: Dispositivos, Conectados, Horarios.
  */
 public class MainActivity extends AppCompatActivity {

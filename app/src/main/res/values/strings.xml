@@ -39,7 +39,7 @@
     <string name="login_message">Se guardan solo en este celular.</string>
     <string name="login_user_hint">Usuario del router</string>
     <string name="login_pass_hint">Contraseña del router</string>
-    <string name="about_text">Router Nativo 1.0\nControl nativo del FiberHome HG6145F (192.168.100.1) por HTTP, sin WebView.\n\nLa contraseña del router solo se guarda en este celular.</string>
+    <string name="about_text">Router Nativo 1.1\nControl nativo del Huawei HG8145V5V3 (192.168.1.254) por HTTP, sin WebView.\n\nLa contraseña del router solo se guarda en este celular.</string>
     <string name="hero_title">Estado de la red</string>
     <string name="stat_online">con internet</string>
     <string name="stat_blocked">bloqueados</string>

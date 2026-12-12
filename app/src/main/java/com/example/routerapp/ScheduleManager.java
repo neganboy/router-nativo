@@ -16,12 +16,13 @@ import java.util.Map;
  * para el router. La plantilla del router se llama "rp" + MAC sin dos puntos,
  * igual que antes.
  *
- * UNVERIFIED antes: las llamadas usan RouterClient.pcPost, que desde v17 va
- * por el mismo protocolo XHR que el login y el filtro MAC (ver RouterClient).
- * VERIFICADO 2026-12-11: Omar puso un horario 00:05-00:08 a la TV y el
- * router lo aplicó ("Horario guardado y activo en el router", la TV se quedó
- * sin internet en la ventana). Los métodos y los datos son los mismos que
- * usaba watcher.js.
+ * HUAWEI (v1.1): las llamadas usan RouterClient.pcPost, que traduce los
+ * métodos de la v1.0 (FiberHome) al CGI del Huawei: las ventanas de internet
+ * permitido se escriben como Duration con DurationPolicy=1 ("Solo internet")
+ * y una fila por día (RepeatDay es un dígito: 0=Todos, 1=Lun ... 7=Dom); al
+ * leer, las filas se agrupan por (inicio, fin, política) para que coincidan
+ * con las ventanas. SIN VERIFICAR todavía contra el módem real: la prueba
+ * de la v1.0 (Omar, horario 00:05-00:08 a la TV) era contra el FiberHome.
  */
 public class ScheduleManager {
 

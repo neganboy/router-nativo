@@ -1,11 +1,12 @@
 # Router Nativo
 
-App Android nativa (Java) para controlar el router **FiberHome HG6145F (Totalplay,
-192.168.100.1)** sin WebView y sin JavaScript: habla directo con el router por HTTP.
+App Android nativa (Java) para controlar el módem **Huawei HG8145V5V3 (Telmex,
+192.168.1.254)** sin WebView y sin JavaScript: habla directo con el módem por HTTP.
 
-Hecha desde cero tomando la lógica y las funciones del repositorio original
-`Router-app` (dispositivos, bloqueos, horarios / control parental, avisos), pero
-con interfaz 100% nativa y un diseño distinto y más limpio.
+Puerto de la v1.0, que era para el FiberHome HG6145F de Totalplay. La interfaz
+es la misma; lo que cambia es el protocolo con el que se habla al módem, tomado
+de los scripts del módulo MaxG Router (`lib.sh`, `ctl.sh`, `ext.sh`) y de sus
+parsers (`RouterState.kt`).
 
 ## Qué hace
 
@@ -15,7 +16,7 @@ con interfaz 100% nativa y un diseño distinto y más limpio.
   bloqueo, desbloqueo, bloqueo temporal (se desbloquea solo en X minutos),
   bloquear todos / desbloquear todos, agregar y quitar.
 - **Conectados**: lista de clientes WiFi del router con banda (2.4G / 5G), nombre,
-  MAC, IP y velocidad. Detecta MAC aleatorias (el segundo dígito en hexadecimal
+  MAC, IP y tiempo conectado. Detecta MAC aleatorias (el segundo dígito en hexadecimal
   tiene el bit 2) y avisa cuando aparece un dispositivo nuevo o cuando un
   dispositivo conocido vuelve con otro MAC.
 - **Horarios** (control parental): sin internet desde/hasta una hora, en los días
@@ -25,8 +26,7 @@ con interfaz 100% nativa y un diseño distinto y más limpio.
   avisa con notificaciones (dispositivo nuevo, MAC aleatoria, fin de bloqueo
   temporal).
 - **Diagnóstico**: botón en el menú que prueba la conexión y muestra qué páginas
-  y formularios del router se pudieron descubrir (sirve para confirmar las rutas
-  HTTP del router en tu red).
+  del módem responden (sirve para confirmar las rutas HTTP del módem en tu red).
 
 ## Diseño
 
@@ -43,59 +43,73 @@ que cuentan, punto de estado que pulsa, rebote al tocar, hero que se colapsa al
 hacer scroll y diálogos con entrada suave. Las listas usan DiffUtil, así que el
 sondeo cada 2 s ya no reinicia ni parpadea las tarjetas.
 
-## Cómo se habla con el router (importante)
+## Cómo se habla con el módem (importante)
 
-La app no usa WebView. Usa `HttpURLConnection` con cookies de sesión
+La app no usa WebView. Usa `HttpURLConnection` con cookie de sesión
 (`RouterClient.java`):
 
-- **Login**: descarga `login_inter.html`, lee la acción del formulario y envía
-  `user_name` / `loginpp` (los mismos campos que usaba la app original).
-- **Clientes**: descubre la página de clientes WiFi siguiendo los enlaces/iframes
-  de la página principal y lee la tabla (bandas `2.4G WIFI CLIENTS LIST` /
-  `5G WIFI CLIENTS LIST`, MAC, IP, velocidad), igual que hacía el código original.
-- **Filtro MAC**: descarga `mac_filter_inter.html`, lee la tabla `mac_filter_List`
-  y envía los mismos campos que usaba el código original (`mac_address`,
-  `mac_start_hour/min`, `mac_end_hour/min`, `mac_enable`).
-- **Control parental**: usa los mismos métodos y datos que usaba el código
-  original (`set_parental_control_template`, `set_parental_control_time_info`,
-  `set_parental_mac_template_info`, `set_parental_control_info`, con
-  `parental_control_info` y `mac_template_data`).
+- **Login**: GET `/index.asp` con la cookie inicial
+  `Cookie=body:Language:spanish:id=-1`, POST `/asp/GetRandCount.asp` para el
+  token, y POST `/login.cgi` con `UserName` en claro, `PassWord` en base64,
+  `Language=spanish` y `x.X_HW_Token`. La sesión llega en `Set-Cookie: sid=...`.
+  Sin sesión, el módem devuelve la página "Waiting" (`top.location.replace`).
+- **Clientes**: GET `/html/bbsp/common/GetLanUserDevInfo.asp`, constructores
+  `new USERDevice(...)` (17 argumentos) y `new stWifiWorkingMode(...)` para
+  la banda. Solo se muestran los equipos en línea; el módem devuelve el
+  arreglo duplicado y se deduplica por MAC.
+- **Filtro MAC**: GET `/html/bbsp/macfilter/macfilter.asp`, constructores
+  `new stMacFilter(dominio, MAC, alias)`; `enableFilter` y `Mode`
+  (`0` = lista negra, `1` = lista blanca). Bloquear: `set.cgi` con
+  `x.MacFilterRight=1` y luego `add.cgi` con `x.SourceMACAddress` y
+  `x.DeviceAlias`. Desbloquear: `del.cgi` con el dominio completo de la regla.
+  Cada escritura lleva un token nuevo (`&x.X_HW_Token=...`).
+- **Control parental**: GET `/html/bbsp/common/parentalctrlinfo.asp`, arreglos
+  `ChildListArray` y `TemplatesListArray`. Las plantillas viven en
+  `InternetGatewayDevice.X_HW_Security.ParentalCtrl.Templates.N`. Las ventanas
+  de internet permitido se escriben como `Duration` con `DurationPolicy=1`
+  ("Solo internet") y una fila por día (`RepeatDay` es un dígito: `0`=Todos,
+  `1`=Lun ... `7`=Dom). El Huawei no tiene interruptor global de control
+  parental en el protocolo documentado: el control se activa al vincular una
+  plantilla con un MAC.
 
 ## ⚠️ NO VERIFICADO — hay que probarlo en tu red
 
-**No pude probar la app contra el router real** (desde aquí no se llega a
-`192.168.100.1`). Lo que el código original probaba era el comportamiento a
-través del WebView; la ruta HTTP exacta que hay detrás de algunas acciones no
-quedó escrita en ese código, así que la app la **descubre en tiempo de
-ejecución** leyendo las páginas del router (acción del formulario, funciones
-`doSave`/`doDelete`, punto de entrada XHR del control parental). Si no la puede
-descubrir, la app lo dice claramente en vez de inventar que funcionó.
+**No se pudo probar la app contra el módem real** (desde aquí no se llega a
+`192.168.1.254`). Las rutas vienen de los scripts del módulo MaxG Router, que
+sí se probaron en el módem, pero esta app todavía no se ha probado contra el
+módem real. Si algo falla, el diagnóstico lo dice claramente en vez de inventar
+que funcionó.
 
-En concreto, sin verificar contra el router real:
+En concreto, sin verificar contra el módem real:
 
-- La URL/formulario exacto del login y de la sesión (la app lo descubre del
-  formulario de `login_inter.html`).
-- La petición exacta que hay detrás de `doSave()` / `doDelete()` del filtro MAC.
-- La URL exacta de la lista de clientes WiFi.
-- La URL exacta del `XHR.post` del control parental y el método de lectura de
-  su estado.
+- Que el login con token + base64 funcione desde la app (sin root, solo HTTP).
+- Que la lista de clientes (`USERDevice`) traiga los equipos en línea con su banda.
+- Que el bloqueo/desbloqueo por filtro MAC se confirme releyendo la lista.
+- Que los horarios se creen, se lean agrupados y se quiten bien (la traducción
+  de ventanas permitidas a filas `Duration` con `DurationPolicy=1` es la parte
+  con más supuestos: si el módem no respeta la política 1 como "solo internet",
+  los horarios no van a funcionar como se espera).
+- Que el control parental no necesite ningún interruptor global además de
+  vincular la plantilla (en el protocolo documentado no hay ninguno).
 
 **Primer uso**: conéctate al WiFi de tu casa, abre la app, pon tus datos del
 router y usa **⋮ → Probar conexión**. Si algo falla, el diagnóstico te dice
-qué página o formulario no se pudo descubrir; con eso se corrige la ruta en
-`RouterClient.java`.
+qué página no respondió; con eso se corrige la ruta en `RouterClient.java`.
 
 ## Privacidad
 
-- No hay ninguna contraseña, clave WiFi, MAC, número de serie ni keystore en
+- No hay ninguna contraseña del router, clave WiFi, MAC ni número de serie en
   este repositorio.
 - La contraseña del router solo vive en tu celular.
+- El proyecto incluye un `debug.keystore` fijo para que los APK de depuración
+  se instalen encima sin desinstalar (clave de depuración, no de publicación;
+  su contraseña está en `app/build.gradle`).
 
 ## Compilar
 
 El proyecto se compila con GitHub Actions (`.github/workflows/build.yml`):
 Java 17, Gradle 8.7, `gradle assembleDebug`, y sube el APK de depuración como
-artefacto `router-nativo`. No usa ningún keystore.
+artefacto `router-nativo`. Firma con el `debug.keystore` fijo del proyecto.
 
 En local, con Android Studio / SDK instalado: abrir el proyecto y
 `Run > Run 'app'`.

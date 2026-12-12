@@ -1,18 +1,14 @@
 package com.example.routerapp;
 
+import android.util.Base64;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.IvParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.CookieHandler;
-import java.net.CookieManager;
-import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -25,73 +21,93 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Cliente HTTP directo al router FiberHome HG6145F (Totalplay, 192.168.100.1).
- * Sustituye al WebView + panel.js / watcher.js de la app original.
+ * Cliente HTTP directo al módem Huawei HG8145V5V3 (Telmex, 192.168.1.254).
+ * Puerto de la v1.0 (FiberHome HG6145F de Totalplay) al Huawei; la API
+ * pública no cambia, así que la UI no se toca.
  *
- * CONFIRMADO el 2026-12-10 leyendo js/xhr.js del propio router: toda la API
- * es XHR contra ../cgi-bin/ajax (desde html/ es /cgi-bin/ajax), con
- * ajaxmethod=<nombre> y sessionid pedido con get_refresh_sessionid antes de
- * cada POST. Ver xhrGet()/xhrPost().
- * CONFIRMADO el 2026-12-10 leyendo js/aes.js y js/login_inter.js del router:
- * - Login: XHR.post("do_login") con login_name=fhencrypt(user),
- *   xt_yhm=fhencrypt(user), username=user (en claro) y
- *   loginpd=fhencrypt(pass). fhencrypt cifra con AES/CBC/Pkcs7, clave y IV
- *   iguales a U, donde U es el centro de acsRandom (get_acs_random):
- *   U = acsRandom.substring(6) sin los últimos 7 caracteres; el resultado
- *   es el cifrado en hexadecimal en MAYÚSCULAS. Ver fhencrypt().
- * - Clientes: XHR.get("get_lan_status") (lista DHCP con MACAddress,
- *   HostName y Layer2Interface; "WLANConfiguration" = WiFi) y
- *   XHR.get("get_ipv4_lan_info") en wifi_list_inter.html. get_lan_status
- *   exige sesión (sin login devuelve session_valid 0).
- * - Filtro MAC: lectura XHR.get("get_ipv4_mac_filter_info") (mac_filter_data
- *   con ipv4_mac_filter_index y MAC; mac_filter_mode.MACFMode black/white/
- *   timelimit); guardar/borrar XHR.post("set_ipv4_mac_filter_info") con
- *   action "add"/"edit"/"delete" e ipv4_mac_filter_index.
- * SIN VERIFICAR (UNVERIFIED) todavía: los campos exactos de tiempo/modo al
- * agregar una regla MAC (cola de doSave) y los métodos set_* de control
- * parental; se preguntan en diagnose() y, si no se pueden confirmar, se
- * devuelve un error claro en vez de inventar que funcionó.
+ * Protocolo tomado de los scripts del módulo MaxG Router (lib.sh, ctl.sh,
+ * ext.sh) y de sus parsers en Kotlin (RouterState.kt). Sin root, sin WebView,
+ * sin librerías nuevas: HttpURLConnection directo.
  *
- * Datos confirmados en el código original:
- * - Login: página login_inter.html, campos user_name / loginpp, botón login_btn.
- * - Filtro MAC: página mac_filter_inter.html, tabla mac_filter_List, campos
- *   mac_address, mac_start_hour/min, mac_end_hour/min, mac_enable, funciones
- *   doSave() / doDelete(idx). Bloqueo de 00:00 a 23:59.
- * - Clientes: se navega por los textos "Status" > "Wireless Status" >
- *   "WIFI Client List"; la tabla trae banda (2.4G / 5G), nombre, MAC, IP y
- *   velocidad ("Receiving Rate").
- * - Control parental: página parental_control_inter.html, métodos XHR.post
- *   set_parental_control_template, set_parental_control_time_info,
- *   set_parental_mac_template_info y set_parental_control_info, con los datos
- *   parental_control_info y mac_template_data.
+ * - Sesión: GET /index.asp con la cookie inicial
+ *   "Cookie=body:Language:spanish:id=-1"; luego POST /asp/GetRandCount.asp
+ *   para el token (texto plano, primer [A-Za-z0-9]{8,}); luego POST
+ *   /login.cgi con UserName en claro, PassWord en base64, Language=spanish
+ *   y x.X_HW_Token. El módem devuelve la sesión en Set-Cookie: sid=...;
+ *   se guarda en memoria y se manda en cada petición.
+ * - Sin sesión válida el módem devuelve la página "Waiting"
+ *   (top.location.replace + &lt;title&gt;Waiting) o la pantalla de login.
+ *   fetchPage() vuelve a entrar sola una vez con las credenciales
+ *   guardadas en memoria (como fetchp() de ctl.sh).
+ * - Escritura: cada POST lleva un token nuevo (POST /asp/GetRandCount.asp)
+ *   y el cuerpo termina en &amp;x.X_HW_Token=&lt;token&gt;. Rutas set.cgi /
+ *   add.cgi / del.cgi con x=&lt;dominio&gt; y RequestFile=&lt;página .asp&gt;.
+ * - Clientes: /html/bbsp/common/GetLanUserDevInfo.asp, constructores
+ *   new USERDevice(...) (17 argumentos: dominio, IP, MAC, puerto, tipo IP,
+ *   tipo de equipo, estado, pt, tiempo, host, v4, v6, ..., alias, ...,
+ *   lease, última vez) y new stWifiWorkingMode(...) para la banda.
+ *   El módem devuelve el arreglo duplicado: se deduplica por MAC y solo
+ *   se muestran los equipos en línea (la pestaña es "Conectados").
+ * - Filtro MAC: /html/bbsp/macfilter/macfilter.asp, constructores
+ *   new stMacFilter(dominio, MAC, alias); enableFilter '1'/'0' y
+ *   Mode '0' = lista negra, '1' = lista blanca. Bloquear: primero
+ *   set.cgi MacFilterRight=1 y luego add.cgi con SourceMACAddress y
+ *   DeviceAlias. Desbloquear: del.cgi con el dominio completo de la regla.
+ *   La app supone lista negra (Mode 0, el valor por defecto del módem);
+ *   si el filtro está en lista blanca, blockMac() se niega y lo dice.
+ * - Control parental: /html/bbsp/common/parentalctrlinfo.asp, arreglos
+ *   ChildListArray y TemplatesListArray. Plantillas en
+ *   InternetGatewayDevice.X_HW_Security.ParentalCtrl.Templates.N, con
+ *   UrlFilter, Duration y MAC hijos. Las ventanas de internet permitido
+ *   de la app se escriben como Duration con DurationPolicy=1
+ *   ("Solo internet"); RepeatDay del Huawei es UN dígito por fila
+ *   (0=Todos, 1=Lun ... 7=Dom), así que una ventana de varios días se
+ *   escribe como una fila por día y al leer se agrupan por
+ *   (inicio, fin, política). El Huawei no tiene interruptor global de
+ *   control parental en el protocolo documentado: el control se activa
+ *   al vincular una plantilla con un MAC, así que set_parental_control_info
+ *   se acepta sin hacer nada.
+ *
+ * SIN VERIFICAR todavía contra el módem real: todo el protocolo viene de
+ * los scripts del módulo MaxG Router (que sí se probaron en el módem), pero
+ * esta app aún no se ha probado en la red de Alejandro. El diagnóstico
+ * (⋮ → Probar conexión) dice qué páginas responden y qué no.
  */
 public class RouterClient {
 
-    public static final String BASE = "http://192.168.100.1";
-    // Las páginas del firmware viven bajo html/ (la página raíz las lista
-    // como html/login_inter.html, etc.); pedirlas en la raíz da HTTP 400.
-    private static final String LOGIN_PAGE = "html/login_inter.html";
-    private static final String MAIN_PAGE = "html/main_inter.html";
-    private static final String MAC_PAGE = "html/mac_filter_inter.html";
-    private static final String PC_PAGE = "html/parental_control_inter.html";
-    // Endpoint XHR del router (js/xhr.js: var ajaxcgi = "../cgi-bin/ajax").
-    private static final String CGI = "cgi-bin/ajax";
+    public static final String BASE = "http://192.168.1.254";
+
+    private static final String INDEX_PAGE = "index.asp";
+    private static final String TOKEN_PAGE = "asp/GetRandCount.asp";
+    private static final String LOGIN_CGI = "login.cgi";
+    private static final String DEVICES_PAGE = "html/bbsp/common/GetLanUserDevInfo.asp";
+    private static final String MAC_PAGE = "html/bbsp/macfilter/macfilter.asp";
+    private static final String PC_INFO_PAGE = "html/bbsp/common/parentalctrlinfo.asp";
+    private static final String WLAN_PAGE = "html/amp/wlanbasic/WlanTelmex.asp";
+    private static final String WLAN_MF_PAGE = "html/bbsp/wlanmacfilter/wlanmacfilter.asp";
+
+    private static final String PC = "InternetGatewayDevice.X_HW_Security.ParentalCtrl";
+    private static final String RF_TEMPLATE = "html/bbsp/parentalctrl/parentalctrltemplate.asp";
+    private static final String RF_URL = "html/bbsp/parentalctrl/parentalctrlurl.asp";
+    private static final String RF_TIME = "html/bbsp/parentalctrl/parentalctrltime.asp";
+    private static final String RF_MAC = "html/bbsp/parentalctrl/parentalctrlmac.asp";
+    private static final String MF_X = "InternetGatewayDevice.X_HW_Security";
+    private static final String MF_LIST_X = "InternetGatewayDevice.X_HW_Security.MacFilter";
+
+    private static final String INITIAL_COOKIE = "Cookie=body:Language:spanish:id=-1";
 
     private static final Pattern MAC_RE =
             Pattern.compile("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}");
+    private static final Pattern TOKEN_RE = Pattern.compile("[A-Za-z0-9]{8,}");
+    private static final Pattern LOGIN_MARKERS = Pattern.compile(
+            "txt_Username|name=\"?UserName\"?|id=\"?loginbutton", Pattern.CASE_INSENSITIVE);
     private static final int TIMEOUT_MS = 15000;
 
-    private static boolean cookieInit = false;
-    private String pcEndpoint = null; // descubierto en tiempo de ejecución
-    private boolean pcEndpointTried = false;
+    private String cookie = null;   // valor del encabezado Cookie en cada petición
+    private String lastUser = null; // solo en memoria, para renovar la sesión
+    private String lastPass = null;
 
     public RouterClient() {
-        synchronized (RouterClient.class) {
-            if (!cookieInit) {
-                CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
-                cookieInit = true;
-            }
-        }
     }
 
     // ------------------------------------------------------------------ tipos
@@ -150,10 +166,11 @@ public class RouterClient {
             c.setReadTimeout(TIMEOUT_MS);
             c.setInstanceFollowRedirects(true);
             c.setRequestMethod(method);
-            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) RouterNativo/1.0");
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) RouterNativo/1.1");
             c.setRequestProperty("Accept", "text/html,application/json,*/*");
             c.setRequestProperty("Referer", BASE + "/");
             c.setRequestProperty("Accept-Language", "es-MX,es;q=0.9,en;q=0.8");
+            if (cookie != null) c.setRequestProperty("Cookie", cookie);
             if (body != null) {
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", contentType);
@@ -167,6 +184,7 @@ public class RouterClient {
             r.code = c.getResponseCode();
             r.location = c.getHeaderField("Location");
             r.setCookie = c.getHeaderField("Set-Cookie");
+            captureSid(c);
             InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
             r.body = in == null ? "" : readAll(in);
         } catch (Exception e) {
@@ -178,6 +196,28 @@ public class RouterClient {
             if (c != null) c.disconnect();
         }
         return r;
+    }
+
+    /** Si la respuesta trae Set-Cookie: sid=..., esa pasa a ser la cookie de sesión. */
+    private void captureSid(HttpURLConnection c) {
+        try {
+            Map<String, List<String>> headers = c.getHeaderFields();
+            if (headers == null) return;
+            for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+                if (e.getKey() == null || !e.getKey().equalsIgnoreCase("Set-Cookie")) continue;
+                for (String v : e.getValue()) {
+                    if (v == null) continue;
+                    String t = v.trim();
+                    if (t.regionMatches(true, 0, "sid=", 0, 4)) {
+                        int sc = t.indexOf(';');
+                        cookie = sc > 0 ? t.substring(0, sc) : t;
+                        return;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            // nada
+        }
     }
 
     private String readAll(InputStream in) {
@@ -193,143 +233,14 @@ public class RouterClient {
         }
     }
 
-    private String formBody(Map<String, String> fields) {
-        StringBuilder sb = new StringBuilder();
+    private static String enc(String s) {
+        if (s == null) return "";
         try {
-            for (Map.Entry<String, String> e : fields.entrySet()) {
-                if (sb.length() > 0) sb.append('&');
-                sb.append(URLEncoder.encode(e.getKey(), "UTF-8"));
-                sb.append('=');
-                sb.append(URLEncoder.encode(e.getValue(), "UTF-8"));
-            }
+            return URLEncoder.encode(s, "UTF-8");
         } catch (Exception e) {
-            // nada
-        }
-        return sb.toString();
-    }
-
-    private String resolve(String pageUrl, String rel) {
-        if (rel == null || rel.length() == 0) return pageUrl;
-        if (rel.startsWith("http")) return rel;
-        if (rel.startsWith("/")) return BASE + rel;
-        int slash = pageUrl.lastIndexOf('/');
-        return pageUrl.substring(0, slash + 1) + rel;
-    }
-
-    // ------------------------------------------------------- API XHR (cgi-bin/ajax)
-    // Protocolo exacto de js/xhr.js del router:
-    // - GET:  ajaxcgi?ajaxmethod=<metodo>&...&_=aleatorio
-    // - POST: primero GET get_refresh_sessionid, se agrega data.sessionid y se
-    //   hace POST url-encoded con Content-type application/x-www-form-urlencoded
-    //   y cuerpo ajaxmethod=<metodo>&campo=valor&...&_=aleatorio
-    // - la respuesta es JSON; si trae session_valid == 0 hay que volver a entrar.
-    // - el cifrado fhencrypt está comentado en xhr.js: no se usa.
-
-    /** Codifica método + campos como lo hace _encode_new() en xhr.js. */
-    private String xhrEncode(String method, Map<String, String> fields) {
-        Map<String, String> all = new LinkedHashMap<String, String>();
-        if (fields != null) all.putAll(fields);
-        all.put("ajaxmethod", method);
-        all.put("_", Double.toString(Math.random()));
-        return formBody(all);
-    }
-
-    /** Parsea la respuesta JSON del CGI (con el reemplazo _point_ -> "." de parseData). */
-    private Result<JSONObject> parseXhr(Resp r) {
-        if (r.code == -1 || r.body == null) return Result.fail("Sin respuesta del router.");
-        if (r.code != 200) return Result.fail("El router contestó HTTP " + r.code + ".");
-        try {
-            String t = r.body.replace("_point_", ".").trim();
-            return Result.ok(new JSONObject(t));
-        } catch (Exception e) {
-            return Result.fail("Respuesta no JSON del router: " + preview(r.body, 120));
+            return s;
         }
     }
-
-    /** XHR.get(metodo, campos): GET a cgi-bin/ajax. */
-    public Result<JSONObject> xhrGet(String method, Map<String, String> fields) {
-        String q = xhrEncode(method, fields);
-        return parseXhr(request(CGI + "?" + q, "GET", null, null));
-    }
-
-    /** XHR.post(metodo, campos): pide sessionid y luego POST a cgi-bin/ajax. */
-    public Result<JSONObject> xhrPost(String method, Map<String, String> fields) {
-        Result<JSONObject> s = xhrGet("get_refresh_sessionid", null);
-        if (!s.ok) return Result.fail("No se pudo pedir sessionid: " + s.error);
-        String sid = s.data.optString("sessionid", "");
-        if (sid.length() == 0) return Result.fail("El router no devolvió sessionid.");
-        Map<String, String> all = new LinkedHashMap<String, String>();
-        if (fields != null) all.putAll(fields);
-        all.put("sessionid", sid);
-        String body = xhrEncode(method, all);
-        Resp r = request(CGI, "POST", body, "application/x-www-form-urlencoded");
-        return parseXhr(r);
-    }
-
-    // ------------------------------------------------------- cifrado fhencrypt
-    // js/aes.js del router: al cargar la página pide XHR.get("get_acs_random")
-    // y guarda acs_random = respuesta.acsRandom. random_acs() es
-    // acs_random.substring(6) sin los últimos 7 caracteres; ese valor U se
-    // usa como clave Y como IV. encrypt() es CryptoJS.AES.encrypt con
-    // Utf8.parse, modo CBC y relleno Pkcs7; devuelve el cifrado en hex y
-    // fhencrypt lo pasa a MAYÚSCULAS.
-
-    /** Pide el valor aleatorio del router (get_acs_random). GET seguro, no cambia nada. */
-    public Result<String> getAcsRandom() {
-        Result<JSONObject> r = xhrGet("get_acs_random", null);
-        if (!r.ok) return Result.fail(r.error);
-        String v = r.data.optString("acsRandom", "");
-        if (v.length() == 0) return Result.fail("El router no devolvió acsRandom.");
-        return Result.ok(v);
-    }
-
-    /** U = acsRandom sin los primeros 6 caracteres ni los últimos 7. */
-    public static String acsKey(String acsRandom) {
-        String u = acsRandom.substring(6);
-        if (u.length() <= 7) throw new IllegalArgumentException("acsRandom demasiado corto");
-        return u.substring(0, u.length() - 7);
-    }
-
-    /** fhencrypt(texto): AES/CBC/Pkcs7 con clave=IV=U, salida hex en MAYÚSCULAS. */
-    public static String fhencrypt(String plain, String acsRandom) throws Exception {
-        String u = acsKey(acsRandom);
-        byte[] keyBytes = u.getBytes(StandardCharsets.UTF_8);
-        if (keyBytes.length != 16 && keyBytes.length != 24 && keyBytes.length != 32) {
-            throw new IllegalArgumentException("La clave derivada mide " + keyBytes.length
-                    + " bytes; AES necesita 16, 24 o 32.");
-        }
-        SecretKeySpec key = new SecretKeySpec(keyBytes, "AES");
-        IvParameterSpec iv = new IvParameterSpec(keyBytes);
-        Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        c.init(Cipher.ENCRYPT_MODE, key, iv);
-        byte[] out = c.doFinal(plain.getBytes(StandardCharsets.UTF_8));
-        StringBuilder sb = new StringBuilder(out.length * 2);
-        for (byte b : out) sb.append(String.format("%02X", b & 0xFF));
-        return sb.toString();
-    }
-
-    /** Prueba el cifrado con el valor real del router, sin usar credenciales:
-     *  cifra "test" y describe solo longitudes, sin exponer valores. */
-    public Result<String> fhencryptSelfTest() {
-        Result<String> acs = getAcsRandom();
-        if (!acs.ok) return Result.fail(acs.error);
-        try {
-            String u = acsKey(acs.data);
-            String enc = fhencrypt("test", acs.data);
-            return Result.ok("acsRandom=" + acs.data.length() + " caracteres, U=" + u.length()
-                    + " caracteres, cifrado de prueba=" + enc.length() + " hex en mayúsculas");
-        } catch (Exception e) {
-            return Result.fail(e.getMessage());
-        }
-    }
-
-    /** ¿Hay sesión válida? get_lan_status exige login: sin sesión da session_valid 0. */
-    public boolean hasValidSession() {
-        Result<JSONObject> r = xhrGet("get_lan_status", null);
-        return r.ok && r.data.optInt("session_valid", 0) == 1;
-    }
-
-    // ------------------------------------------------------------- HTML utils
 
     /** Primeros n caracteres del cuerpo, en una sola línea (para el diagnóstico). */
     private static String preview(String body, int n) {
@@ -346,161 +257,217 @@ public class RouterClient {
         return eq > 0 ? setCookie.substring(0, eq) : setCookie;
     }
 
-    private static String stripTags(String html) {
-        if (html == null) return "";
-        return html.replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+    private static String codeText(Resp r) {
+        return r.code == -1 ? "sin respuesta" : "HTTP " + r.code;
     }
 
-    private static List<String> findMacs(String text) {
-        List<String> out = new ArrayList<String>();
-        if (text == null) return out;
-        Matcher m = MAC_RE.matcher(text);
-        while (m.find()) {
-            String mac = m.group().toUpperCase();
-            if (!out.contains(mac)) out.add(mac);
+    /** Última línea del cuerpo que contiene needle, o "" si no hay ninguna. */
+    private static String lastLineWith(String body, String needle) {
+        if (body == null) return "";
+        String found = "";
+        for (String line : body.split("\n")) {
+            if (line.contains(needle)) found = line;
         }
-        return out;
+        return found;
     }
 
-    /** Acción del primer <form> de la página, o null. */
-    private static String findFormAction(String html) {
-        if (html == null) return null;
-        Matcher m = Pattern.compile("(?i)<form[^>]*action\\s*=\\s*\"([^\"]+)\"").matcher(html);
-        if (m.find()) return m.group(1);
-        m = Pattern.compile("(?i)<form[^>]*action\\s*=\\s*'([^']+)'").matcher(html);
-        if (m.find()) return m.group(1);
-        return null;
-    }
+    // ------------------------------------------------- parseo de constructores
+    // Igual que ctorArgs() de RouterState.kt: extrae los argumentos de cada
+    // `new Nombre("..","..",...)` de una línea, respetando las comillas y
+    // desescapando \xHH (p. ej. \x3a = ':') y \c.
 
-    private static List<String> findHrefs(String html) {
-        List<String> out = new ArrayList<String>();
-        if (html == null) return out;
-        Matcher m = Pattern.compile("(?i)(?:src|href)\\s*=\\s*\"([^\"]+\\.html?[^\"]*)\"").matcher(html);
-        while (m.find()) {
-            if (!out.contains(m.group(1))) out.add(m.group(1));
-        }
-        return out;
-    }
-
-    /** Todos los recursos .js/.html/.cgi mencionados entre comillas en el HTML/JS. */
-    private static List<String> findResources(String html) {
-        List<String> out = new ArrayList<String>();
-        if (html == null) return out;
-        Matcher m = Pattern.compile("[\"']([^\"'\\s]+?\\.(?:js|html?|cgi|asp|php))(?:\\?[^\"'\\s]*)?[\"']").matcher(html);
-        while (m.find()) {
-            String u = m.group(1);
-            if (!out.contains(u)) out.add(u);
-        }
-        return out;
-    }
-
-    /** Primeras líneas de un JS que mencionan alguna palabra clave (máx. 12). */
-    private static List<String> scanJs(String js, String[] keys) {
-        return scanJsN(js, keys, 12);
-    }
-
-    /** Primeras líneas de un JS que mencionan alguna palabra clave (máx. n). */
-    private static List<String> scanJsN(String js, String[] keys, int max) {
-        List<String> out = new ArrayList<String>();
-        if (js == null) return out;
-        String[] lines = js.split("\n");
-        for (String line : lines) {
-            String low = line.toLowerCase();
-            boolean hit = false;
-            for (String k : keys) {
-                if (low.contains(k)) { hit = true; break; }
+    private static List<List<String>> ctorArgs(String line, String name) {
+        List<List<String>> out = new ArrayList<List<String>>();
+        if (line == null) return out;
+        String needle = "new " + name + "(";
+        int idx = line.indexOf(needle);
+        while (idx >= 0) {
+            int i = idx + needle.length();
+            List<String> args = new ArrayList<String>();
+            boolean closed = false;
+            while (i < line.length()) {
+                char c = line.charAt(i);
+                if (c == ' ' || c == '\t' || c == ',') { i++; continue; }
+                if (c == ')') { i++; closed = true; break; }
+                if (c == '"') {
+                    StringBuilder sb = new StringBuilder();
+                    i++;
+                    while (i < line.length()) {
+                        char ch = line.charAt(i);
+                        if (ch == '\\' && i + 1 < line.length()) {
+                            char n = line.charAt(i + 1);
+                            if (n == 'x' && i + 3 < line.length()) {
+                                Integer v = null;
+                                try {
+                                    v = Integer.parseInt(line.substring(i + 2, i + 4), 16);
+                                } catch (Exception e) {
+                                    v = null;
+                                }
+                                if (v != null) {
+                                    sb.append((char) v.intValue());
+                                    i += 4;
+                                    continue;
+                                }
+                            }
+                            sb.append(n);
+                            i += 2;
+                            continue;
+                        }
+                        if (ch == '"') { i++; break; }
+                        sb.append(ch);
+                        i++;
+                    }
+                    args.add(sb.toString());
+                    continue;
+                }
+                break;
             }
-            if (hit) {
-                String t = line.replaceAll("\\s+", " ").trim();
-                if (t.length() > 160) t = t.substring(0, 160) + "…";
-                if (!out.contains(t)) out.add(t);
-                if (out.size() >= max) break;
-            }
+            if (closed && !args.isEmpty()) out.add(args);
+            idx = line.indexOf(needle, idx + 1);
         }
         return out;
     }
 
-    /** Busca en el HTML/JS una URL que parezca el punto de entrada de una función. */
-    private static String findJsUrl(String html, String funcName) {
-        if (html == null) return null;
-        int i = html.indexOf(funcName);
-        if (i < 0) return null;
-        String chunk = html.substring(i, Math.min(html.length(), i + 4000));
-        Matcher m = Pattern.compile("[\"']([^\"']*(?:cgi|action|\\.php|\\.asp)[^\"']*)[\"']").matcher(chunk);
-        if (m.find()) return m.group(1);
-        return null;
+    /** La página "Waiting" que el módem manda cuando la sesión no es válida. */
+    private static boolean isStub(String body) {
+        if (body == null) return false;
+        String low = body.toLowerCase();
+        return low.contains("top.location.replace") && low.contains("<title>waiting");
+    }
+
+    /** ¿Es la pantalla de login? (marcas de lib.sh: logged_in). */
+    private static boolean isLoginPage(String body) {
+        if (body == null) return true;
+        return LOGIN_MARKERS.matcher(body).find();
+    }
+
+    /** ¿El cuerpo es una página interna con sesión válida? */
+    private static boolean loggedIn(String body) {
+        if (body == null || body.length() == 0) return false;
+        return !isStub(body) && !isLoginPage(body);
+    }
+
+    // ------------------------------------------------------- token y escritura
+
+    /** Token nuevo: POST /asp/GetRandCount.asp (igual que gettok() en ctl.sh). */
+    private Result<String> getToken() {
+        Resp r = request(TOKEN_PAGE, "POST", "", "application/x-www-form-urlencoded");
+        if (r.code == -1) return Result.fail("Sin respuesta del módem al pedir token.");
+        if (r.code != 200) return Result.fail("El módem contestó HTTP " + r.code + " al pedir token.");
+        if (r.body == null) return Result.fail("El módem no devolvió token.");
+        String t = r.body.replace("\uFEFF", "").replace("\r", "").replace("\n", "").replace(" ", "");
+        Matcher m = TOKEN_RE.matcher(t);
+        if (!m.find()) {
+            return Result.fail("El módem no devolvió token (respuesta: " + preview(r.body, 120) + ").");
+        }
+        return Result.ok(m.group());
+    }
+
+    /** GET con renovación de sesión: si sale la página "Waiting" y hay
+     * credenciales guardadas en memoria, vuelve a entrar una vez y reintenta. */
+    private Resp fetchPage(String path) {
+        Resp r = request(path, "GET", null, null);
+        if (r.code == 200 && r.body != null && isStub(r.body)
+                && lastUser != null && lastPass != null) {
+            if (login(lastUser, lastPass).ok) r = request(path, "GET", null, null);
+        }
+        return r;
+    }
+
+    /** POST con token nuevo (igual que write() en ctl.sh/ext.sh).
+     * true si el módem respondió y no devolvió la página "Waiting". */
+    private boolean write(String cgiPath, String data) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            Result<String> tok = getToken();
+            if (!tok.ok) return false;
+            String body = (data == null || data.length() == 0 ? "" : data + "&")
+                    + "x.X_HW_Token=" + tok.data;
+            Resp r = request(cgiPath, "POST", body, "application/x-www-form-urlencoded");
+            if (r.code == -1) return false;
+            if (r.body != null && isStub(r.body)) {
+                if (attempt == 0 && lastUser != null && lastPass != null
+                        && login(lastUser, lastPass).ok) continue;
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** "2:45" -> "2 h 45 min" (tiempo conectado, igual que la WebUI). */
+    private static String fmtTime(String t) {
+        if (t == null) return "";
+        Matcher m = Pattern.compile("^(\\d+):(\\d+)$").matcher(t.trim());
+        if (!m.matches()) return t;
+        int h;
+        try {
+            h = Integer.parseInt(m.group(1));
+        } catch (Exception e) {
+            return t;
+        }
+        return (h > 0 ? h + " h " : "") + m.group(2) + " min";
     }
 
     // ------------------------------------------------------------------ login
 
     /**
-     * Inicia sesión. UNVERIFIED: la URL exacta del POST se descubre del
-     * formulario de login_inter.html; los campos son los del código original.
-     */
-    /**
-     * Login real del router (js/login_inter.js doLoginRequest):
-     * XHR.post("do_login") con login_name y xt_yhm cifrados con fhencrypt,
-     * username en claro y loginpd cifrada. El éxito se comprueba pidiendo
-     * get_lan_status: con sesión válida devuelve session_valid 1.
+     * Inicio de sesión del Huawei (igual que router_login() en lib.sh):
+     * GET /index.asp con la cookie inicial, POST /asp/GetRandCount.asp
+     * para el token, POST /login.cgi con UserName en claro y PassWord en
+     * base64. La sesión (sid=...) llega en Set-Cookie y se verifica
+     * pidiendo /index.asp.
      */
     public Result<Boolean> login(String user, String pass) {
-        Result<String> acs = getAcsRandom();
-        if (!acs.ok) {
-            return Result.fail("No se pudo pedir la clave aleatoria al router (get_acs_random): "
-                    + acs.error);
+        lastUser = user;
+        lastPass = pass;
+        cookie = INITIAL_COOKIE;
+        Resp idx = request(INDEX_PAGE, "GET", null, null);
+        if (idx.code == -1) {
+            return Result.fail("Sin respuesta del módem (¿estás en su Wi-Fi? " + BASE + ").");
         }
-        String encUser;
-        String encPass;
-        try {
-            encUser = fhencrypt(user, acs.data);
-            encPass = fhencrypt(pass, acs.data);
-        } catch (Exception e) {
-            return Result.fail("No se pudo cifrar el usuario/clave: " + e.getMessage());
+        Result<String> tok = getToken();
+        if (!tok.ok) return Result.fail("No se pudo pedir el token al módem: " + tok.error);
+        String body = "UserName=" + enc(user)
+                + "&PassWord=" + Base64.encodeToString(
+                        pass.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP)
+                + "&Language=spanish&x.X_HW_Token=" + tok.data;
+        Resp r = request(LOGIN_CGI, "POST", body, "application/x-www-form-urlencoded");
+        if (r.code == -1) return Result.fail("Sin respuesta del módem al entrar (login.cgi).");
+        if (cookie == null || !cookie.toLowerCase().startsWith("sid=")) {
+            return Result.fail("El módem no entregó sesión. Respuesta: " + preview(r.body, 200));
         }
-        Map<String, String> f = new LinkedHashMap<String, String>();
-        f.put("login_name", encUser);
-        f.put("xt_yhm", encUser);
-        f.put("username", user);
-        f.put("loginpd", encPass);
-        Result<JSONObject> r = xhrPost("do_login", f);
-        if (!r.ok) {
-            return Result.fail("El router no respondió al login (do_login): " + r.error);
-        }
-        if (hasValidSession()) return Result.ok(true);
-        return Result.fail("El router no aceptó el login. Respuesta: "
-                + preview(r.data.toString(), 200));
+        Resp check = request(INDEX_PAGE, "GET", null, null);
+        if (check.code != -1 && loggedIn(check.body)) return Result.ok(true);
+        return Result.fail("El módem no aceptó el login (usuario o contraseña).");
+    }
+
+    /** ¿Hay sesión válida? GET /index.asp y ver que no sea login ni "Waiting". */
+    public boolean hasValidSession() {
+        Resp r = request(INDEX_PAGE, "GET", null, null);
+        return r.code == 200 && loggedIn(r.body);
     }
 
     public boolean looksLoggedIn() {
-        if (hasValidSession()) return true;
-        Resp main = request(MAIN_PAGE, "GET", null, null);
-        String b = main.body == null ? "" : main.body;
-        return main.code == 200 && !b.contains("login_inter") && !b.contains("user_name");
+        return hasValidSession();
     }
 
     // ------------------------------------------------------------- filtro MAC
 
-    private Resp fetchMacPage() {
-        return request(MAC_PAGE, "GET", null, null);
-    }
-
-    /** MACs bloqueados según XHR.get("get_ipv4_mac_filter_info"): mapa MAC -> índice de regla.
-     * La respuesta anida todo bajo "ipv4_mac_filter_info" (MACFEnable,
-     * MACFMode y mac_filter_data); leerlo en el nivel superior daba vacío. */
+    /** MACs bloqueados: mapa MAC -> dominio completo de la regla
+     * (InternetGatewayDevice.X_HW_Security.MacFilter.N), que es lo que
+     * necesita unblockMac() para borrarla. */
     public Result<Map<String, String>> getBlockedMacsWithIndex() {
-        Result<JSONObject> r = xhrGet("get_ipv4_mac_filter_info", null);
-        if (!r.ok) return Result.fail("No se pudo leer el filtro MAC del router: " + r.error);
+        Resp r = fetchPage(MAC_PAGE);
+        if (r.code == -1) return Result.fail("Sin respuesta del módem al leer el filtro MAC.");
+        if (r.body == null || isStub(r.body)) {
+            return Result.fail("El módem no entregó el filtro MAC (sin sesión). Inicia sesión primero.");
+        }
         Map<String, String> out = new LinkedHashMap<String, String>();
-        JSONObject info = r.data.optJSONObject("ipv4_mac_filter_info");
-        JSONArray arr = info == null ? null : info.optJSONArray("mac_filter_data");
-        if (arr != null) {
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject e = arr.optJSONObject(i);
-                if (e == null) continue;
-                String mac = e.optString("MAC", "");
-                if (mac.length() == 0) continue;
-                out.put(mac.toUpperCase(), e.optString("ipv4_mac_filter_index", ""));
-            }
+        String line = lastLineWith(r.body, "var MacFilter");
+        for (List<String> a : ctorArgs(line, "stMacFilter")) {
+            if (a.size() < 3) continue;
+            String mac = a.get(1).toUpperCase();
+            if (MAC_RE.matcher(mac).matches()) out.put(mac, a.get(0));
         }
         return Result.ok(out);
     }
@@ -511,520 +478,568 @@ public class RouterClient {
         return Result.ok(new ArrayList<String>(r.data.keySet()));
     }
 
-    /** Modo actual del filtro MAC (black/white/timelimit), o "" si no se pudo leer. */
+    /** Modo actual del filtro MAC: "black" (lista negra, Mode 0) o
+     * "white" (lista blanca, Mode 1); "" si no se pudo leer. */
     public String getMacFilterMode() {
-        Result<JSONObject> r = xhrGet("get_ipv4_mac_filter_info", null);
-        if (!r.ok) return "";
-        JSONObject info = r.data.optJSONObject("ipv4_mac_filter_info");
-        return info == null ? "" : info.optString("MACFMode", "");
+        Resp r = fetchPage(MAC_PAGE);
+        if (r.code == -1 || r.body == null) return "";
+        Matcher m = Pattern.compile("\\bMode\\s*=\\s*'(\\d)'").matcher(r.body);
+        if (!m.find()) return "";
+        return "1".equals(m.group(1)) ? "white" : "black";
     }
 
     /**
-     * Bloquea un MAC con XHR.post("set_ipv4_mac_filter_info"), exactamente
-     * como doSave() de mac_filter_inter.js para MEX_TP (no IDN_IMI): action
-     * "add" + MAC en mayúsculas + TimeStart/TimeStop del formulario
-     * (bloqueo completo 00:00-23:59) + Enable "1" (opción Enable del
-     * selector mac_enable). Para este operador doSave NO manda MACFmode ni
-     * TimeLimit. El error anterior era de lectura, no del bloqueo: la app
-     * buscaba mac_filter_data en el nivel superior y la respuesta la anida
-     * bajo ipv4_mac_filter_info, así que siempre veía la lista vacía.
+     * Bloquea un MAC, igual que mfblock() en ctl.sh: primero activa el
+     * filtro (set.cgi MacFilterRight=1) y luego agrega la regla con
+     * SourceMACAddress y DeviceAlias. Se verifica releyendo la lista.
+     * En modo lista blanca no se bloquea: agregar un MAC ahí lo permitiría.
      */
     public Result<Boolean> blockMac(String mac) {
-        Map<String, String> f = new LinkedHashMap<String, String>();
-        f.put("action", "add");
-        f.put("MAC", mac.toUpperCase());
-        f.put("TimeStart", "00:00");
-        f.put("TimeStop", "23:59");
-        f.put("Enable", "1");
-        Result<JSONObject> r = xhrPost("set_ipv4_mac_filter_info", f);
-        if (!r.ok) return Result.fail("El router no respondió al bloquear: " + r.error);
+        String m = mac.toUpperCase();
+        if (!MAC_RE.matcher(m).matches()) return Result.fail("MAC no válido: " + mac);
+        String mode = getMacFilterMode();
+        if ("white".equals(mode)) {
+            return Result.fail("El filtro MAC está en modo lista blanca: agregar un MAC "
+                    + "lo permitiría, no lo bloquearía. Cambia el modo a lista negra en el módem.");
+        }
+        if (!write("set.cgi?x=" + MF_X + "&RequestFile=" + MAC_PAGE, "x.MacFilterRight=1")) {
+            return Result.fail("El módem no respondió al activar el filtro MAC.");
+        }
+        if (!write("add.cgi?x=" + MF_LIST_X + "&RequestFile=" + MAC_PAGE,
+                "x.SourceMACAddress=" + enc(m) + "&x.DeviceAlias=dispositivo")) {
+            return Result.fail("El módem no respondió al bloquear.");
+        }
         Result<Map<String, String>> list = getBlockedMacsWithIndex();
-        if (list.ok && list.data.containsKey(mac.toUpperCase())) return Result.ok(true);
-        return Result.fail("El router respondió, pero el MAC no aparece bloqueado. Respuesta: "
-                + preview(r.data.toString(), 400));
+        if (list.ok && list.data.containsKey(m)) return Result.ok(true);
+        return Result.fail("El módem respondió, pero el MAC no aparece bloqueado. "
+                + "Revisa el Diagnóstico.");
     }
 
     /**
-     * Desbloquea un MAC borrando su regla, como doDelete(index) de
-     * mac_filter_inter.js: XHR.post("set_ipv4_mac_filter_info") con
-     * action "delete" + ipv4_mac_filter_index.
+     * Desbloquea un MAC borrando su regla, igual que mfunblock() en ctl.sh:
+     * del.cgi con el dominio completo de la regla.
      */
     public Result<Boolean> unblockMac(String mac) {
+        String m = mac.toUpperCase();
         Result<Map<String, String>> list = getBlockedMacsWithIndex();
         if (!list.ok) return Result.fail(list.error);
-        String idx = list.data.get(mac.toUpperCase());
-        if (idx == null || idx.length() == 0) {
+        String dn = list.data.get(m);
+        if (dn == null || dn.length() == 0) {
             return Result.fail("Ese MAC no aparece como bloqueado en el router.");
         }
-        Map<String, String> f = new LinkedHashMap<String, String>();
-        f.put("action", "delete");
-        f.put("ipv4_mac_filter_index", idx);
-        Result<JSONObject> r = xhrPost("set_ipv4_mac_filter_info", f);
-        if (!r.ok) return Result.fail("El router no respondió al desbloquear: " + r.error);
+        if (!write("del.cgi?x=" + MF_LIST_X + "&RequestFile=" + MAC_PAGE, dn + "=")) {
+            return Result.fail("El módem no respondió al desbloquear.");
+        }
         Result<Map<String, String>> after = getBlockedMacsWithIndex();
-        if (after.ok && !after.data.containsKey(mac.toUpperCase())) return Result.ok(true);
-        return Result.fail("El router respondió, pero el MAC sigue bloqueado. Respuesta: "
-                + preview(r.data.toString(), 200));
+        if (after.ok && !after.data.containsKey(m)) return Result.ok(true);
+        return Result.fail("El módem respondió, pero el MAC sigue bloqueado.");
     }
 
     // -------------------------------------------------------------- clientes
 
     /**
-     * Lista de clientes con XHR.get("get_lan_status") (dhcp_user_list_inter.js
-     * la sondea con XHR.poll): cada equipo trae MACAddress, HostName,
-     * Layer2Interface ("WLANConfiguration" = WiFi) e IP. Exige sesión: sin
-     * login el router devuelve session_valid 0 y la lista sale vacía.
-     * Si get_lan_status falla, se intenta get_ipv4_lan_info (wifi_list).
+     * Lista de equipos conectados con
+     * /html/bbsp/common/GetLanUserDevInfo.asp: constructores USERDevice
+     * (17 argumentos) y stWifiWorkingMode para la banda. Solo los que
+     * están en línea; el módem devuelve el arreglo duplicado y se
+     * deduplica por MAC.
      */
     public Result<List<Models.ClientDevice>> getClients() {
-        Result<JSONObject> r = xhrGet("get_lan_status", null);
-        if (!r.ok) return Result.fail("No se pudo pedir la lista de clientes: " + r.error);
-        if (r.data.optInt("session_valid", 0) == 0 && !r.data.has("lan_status")) {
+        Resp r = fetchPage(DEVICES_PAGE);
+        if (r.code == -1) return Result.fail("Sin respuesta del módem al pedir la lista de clientes.");
+        if (r.body == null || isStub(r.body)) {
+            return Result.fail("El módem no entregó la lista de clientes (sin sesión). "
+                    + "Inicia sesión primero.");
+        }
+        List<Models.ClientDevice> clients = parseDevices(r.body);
+        if (clients.isEmpty()) {
             return Result.ok(new ArrayList<Models.ClientDevice>(),
-                    "Sin sesión en el router (session_valid 0). Inicia sesión primero.");
+                    "El módem no devolvió equipos conectados en GetLanUserDevInfo.asp.");
         }
-        List<Models.ClientDevice> clients = parseLanUsers(r.data);
-        if (!clients.isEmpty()) return Result.ok(clients);
-        Result<JSONObject> r2 = xhrGet("get_ipv4_lan_info", null);
-        if (r2.ok) {
-            List<Models.ClientDevice> c2 = parseLanUsers(r2.data);
-            if (!c2.isEmpty()) return Result.ok(c2);
-        }
-        return Result.ok(new ArrayList<Models.ClientDevice>(),
-                "El router no devolvió equipos en get_lan_status ni get_ipv4_lan_info.");
+        return Result.ok(clients);
     }
 
-    /** Busca equipos (objetos con MACAddress) en cualquier arreglo del JSON. */
-    private List<Models.ClientDevice> parseLanUsers(JSONObject data) {
-        List<Models.ClientDevice> out = new ArrayList<Models.ClientDevice>();
-        collectLanUsers(data, out);
-        return out;
-    }
-
-    private void collectLanUsers(JSONObject obj, List<Models.ClientDevice> out) {
-        if (obj == null) return;
-        java.util.Iterator<String> keys = obj.keys();
-        while (keys.hasNext()) {
-            String k = keys.next();
-            Object v = obj.opt(k);
-            if (v instanceof JSONArray) {
-                JSONArray arr = (JSONArray) v;
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject e = arr.optJSONObject(i);
-                    if (e == null) continue;
-                    String mac = e.optString("MACAddress", "");
-                    if (mac.length() == 0) continue;
-                    String iface = e.optString("Layer2Interface", "");
-                    String band = iface.contains("WLAN") ? "WiFi" : "LAN";
-                    out.add(new Models.ClientDevice(band,
-                            e.optString("HostName", ""),
-                            mac,
-                            e.optString("IPAddress", e.optString("IP", "")),
-                            ""));
-                }
-            } else if (v instanceof JSONObject) {
-                collectLanUsers((JSONObject) v, out);
-            }
+    private List<Models.ClientDevice> parseDevices(String body) {
+        Map<String, String> wm = new LinkedHashMap<String, String>();
+        String wifiLine = lastLineWith(body, "var WifiWorkingModes");
+        for (List<String> a : ctorArgs(wifiLine, "stWifiWorkingMode")) {
+            if (a.size() > 3) wm.put(a.get(3).toUpperCase(), a.get(1));
         }
-    }
-
-    /** Parsea la tabla de clientes igual que watcher.js __rpClients. */
-    private List<Models.ClientDevice> parseClients(String html) {
-        List<Models.ClientDevice> out = new ArrayList<Models.ClientDevice>();
-        String band = "2.4G";
-        Matcher row = Pattern.compile("(?is)<tr[^>]*>(.*?)</tr>").matcher(html);
-        while (row.find()) {
-            String rowHtml = row.group(1);
-            if (rowHtml.toLowerCase().contains("<tr")) continue;
-            String text = stripTags(rowHtml).toUpperCase();
-            if (text.contains("5G WIFI CLIENTS LIST")) {
-                band = "5G";
-                continue;
-            }
-            if (text.contains("2.4G WIFI CLIENTS LIST")) {
-                band = "2.4G";
-                continue;
-            }
-            List<String> cells = new ArrayList<String>();
-            Matcher td = Pattern.compile("(?is)<t[dh][^>]*>(.*?)</t[dh]>").matcher(rowHtml);
-            while (td.find()) cells.add(stripTags(td.group(1)));
-            int idx = -1;
-            for (int i = 0; i < cells.size(); i++) {
-                if (MAC_RE.matcher(cells.get(i).trim()).matches()) {
-                    idx = i;
-                    break;
-                }
-            }
-            if (idx < 0) continue;
-            String name = idx > 0 ? cells.get(idx - 1) : "";
-            String ip = idx + 1 < cells.size() ? cells.get(idx + 1) : "";
-            String rate = idx + 2 < cells.size() ? cells.get(idx + 2) : "";
-            out.add(new Models.ClientDevice(band, name, cells.get(idx).toUpperCase(), ip, rate));
+        Map<String, Models.ClientDevice> byMac = new LinkedHashMap<String, Models.ClientDevice>();
+        String devLine = lastLineWith(body, "var UserDevinfo");
+        for (List<String> a : ctorArgs(devLine, "USERDevice")) {
+            if (a.size() < 17) continue;
+            String ip = a.get(1);
+            String mac = a.get(2).toUpperCase();
+            String status = a.get(6);
+            String pt = a.get(7);
+            String time = a.get(8);
+            String host = a.get(9);
+            String v4 = a.get(10);
+            String alias = a.get(13);
+            if ("0".equals(v4)) continue;
+            if (!"online".equalsIgnoreCase(status)) continue;
+            String mode = wm.get(mac);
+            String band;
+            if (mode != null && mode.contains("5")) band = "5G";
+            else if (mode != null && mode.contains("2.4")) band = "2.4G";
+            else if ("WIFI".equalsIgnoreCase(pt)) band = "WiFi";
+            else band = "LAN";
+            String name = alias != null && alias.length() > 0 ? alias : host;
+            byMac.put(mac, new Models.ClientDevice(band, name, mac, ip, fmtTime(time)));
         }
-        return out;
+        return new ArrayList<Models.ClientDevice>(byMac.values());
     }
 
     // ------------------------------------------------------- control parental
 
     /**
-     * Llama a un método de control parental por el mismo protocolo XHR que el
-     * login y el filtro MAC (POST a /cgi-bin/ajax, ajaxmethod=<método>). Antes
-     * intentaba adivinar una URL y mandar JSON, y el router nunca contestaba:
-     * por eso los horarios no se podían leer ni aplicar.
+     * Traduce las llamadas de control parental de la app (mismos nombres y
+     * datos que usaba la v1.0 de FiberHome) al protocolo CGI del Huawei.
+     * ScheduleManager no cambia: sigue mandando "set_parental_control_*"
+     * con action add/edit/delete y los mismos campos.
      */
     public Result<JSONObject> pcPost(String method, JSONObject data) {
         try {
-            Map<String, String> fields = new LinkedHashMap<>();
-            java.util.Iterator<String> keys = data.keys();
-            while (keys.hasNext()) {
-                String k = keys.next();
-                fields.put(k, data.optString(k));
+            if ("set_parental_control_template".equals(method)) return pcTemplate(data);
+            if ("set_parental_control_time_info".equals(method)) return pcTimeInfo(data);
+            if ("set_parental_mac_template_info".equals(method)) return pcMacTemplate(data);
+            if ("set_parental_control_info".equals(method)) {
+                // El Huawei no tiene interruptor global de control parental
+                // en el protocolo documentado: el control se activa al
+                // vincular una plantilla con un MAC. Se acepta sin hacer nada.
+                return Result.ok(new JSONObject());
             }
-            return xhrPost(method, fields);
+            return Result.fail("Método de control parental no soportado en Huawei: " + method);
         } catch (Exception e) {
             return Result.fail("Error en control parental (" + method + "): " + e.getMessage());
         }
     }
 
-    /** Estado del control parental. Lee las plantillas con el método CGI que las devuelva. */
-    public Result<PcState> getPcState() {
-        PcState st = new PcState();
-        Resp p = request(PC_PAGE, "GET", null, null);
-        if (p.code == -1 || p.body == null) {
-            st.note = "No se pudo abrir la página de control parental.";
-            return Result.ok(st);
+    /** Plantilla: add.cgi con x.Name y fechas; delete con del.cgi. */
+    private Result<JSONObject> pcTemplate(JSONObject d) {
+        String action = d.optString("action", "add");
+        if ("delete".equals(action)) {
+            String tidx = d.optString("parental_control_index", "");
+            if (tidx.length() == 0) return Result.fail("Falta el índice de la plantilla.");
+            String dn = PC + ".Templates." + tidx;
+            if (!write("del.cgi?x=" + PC + ".Templates&RequestFile=" + RF_TEMPLATE, dn + "=")) {
+                return Result.fail("El módem no respondió al borrar la plantilla.");
+            }
+            return Result.ok(new JSONObject());
         }
-        st.enabled = p.body.contains("parent_control_enable")
-                && p.body.contains("checked");
-        String[] candidates = {"get_parental_control_info", "get_lan_mac_info",
-                "get_parental_mac_template_info"};
-        for (String m : candidates) {
-            Result<JSONObject> r = xhrGet(m, null);
-            if (r.ok && r.data != null && (r.data.has("parental_control_info")
-                    || r.data.has("parental_control_mac_template_info")
-                    || r.data.has("mac_template_data"))) {
-                st.ready = true;
-                st.templates = r.data.optJSONArray("parental_control_info");
-                if (st.templates == null) st.templates = new JSONArray();
-                st.binds = r.data.optJSONArray("parental_control_mac_template_info");
-                if (st.binds == null) st.binds = r.data.optJSONArray("mac_template_data");
-                if (st.binds == null) st.binds = new JSONArray();
-                return Result.ok(st);
+        if ("edit".equals(action)) {
+            // El Huawei no edita plantillas: se borra la vieja y se crea de nuevo.
+            String tidx = d.optString("parental_control_index", d.optString("template_index", ""));
+            if (tidx.length() > 0) {
+                write("del.cgi?x=" + PC + ".Templates&RequestFile=" + RF_TEMPLATE,
+                        PC + ".Templates." + tidx + "=");
             }
         }
-        st.note = "No se pudo leer el estado del control parental del router "
-                + "(ningún método de lectura devolvió plantillas). Los horarios se guardan en el celular "
-                + "y se intentan aplicar igual.";
+        String name = d.optString("Name", "");
+        if (name.length() == 0) return Result.fail("Falta el nombre de la plantilla.");
+        if (!write("add.cgi?x=" + PC + ".Templates&RequestFile=" + RF_TEMPLATE,
+                "x.Name=" + enc(name) + "&x.StartDate=2026-01-01&x.EndDate=2030-01-01")) {
+            return Result.fail("El módem no respondió al crear la plantilla.");
+        }
+        // Sin filtro de URLs: solo horarios (como en la v1.0, UrlFilterRight=0).
+        Result<PcState> st = getPcState();
+        if (st.ok && st.data != null) {
+            for (int i = 0; i < st.data.templates.length(); i++) {
+                JSONObject t = st.data.templates.optJSONObject(i);
+                if (t != null && name.equals(t.optString("Name"))) {
+                    write("set.cgi?x=" + PC + ".Templates." + t.optString("template_index")
+                            + "&RequestFile=" + RF_TEMPLATE, "x.UrlFilterRight=0");
+                    break;
+                }
+            }
+        }
+        return Result.ok(new JSONObject());
+    }
+
+    /**
+     * Horario de una plantilla: las ventanas de internet permitido de la
+     * app se escriben como Duration con DurationPolicy=1 ("Solo internet").
+     * RepeatDay del Huawei es un dígito por fila (0=Todos, 1=Lun ... 7=Dom),
+     * así que una ventana de varios días se escribe como una fila por día.
+     * Edit = borrar las filas viejas del grupo y crear las nuevas.
+     */
+    private Result<JSONObject> pcTimeInfo(JSONObject d) {
+        String action = d.optString("action", "add");
+        String tidx = d.optString("template_index", "");
+        if (tidx.length() == 0) return Result.fail("Falta el índice de la plantilla.");
+        if ("delete".equals(action)) {
+            if (!pcDeleteDurations(d)) {
+                return Result.fail("El módem no respondió al borrar el horario.");
+            }
+            return Result.ok(new JSONObject());
+        }
+        if ("edit".equals(action)) {
+            if (!pcDeleteDurations(d)) {
+                return Result.fail("El módem no respondió al borrar el horario anterior.");
+            }
+        }
+        String start = d.optString("StartTime", "");
+        String end = d.optString("EndTime", "");
+        if (start.length() == 0 || end.length() == 0) {
+            return Result.fail("Falta la hora del horario.");
+        }
+        List<String> digits = repeatDayToDigits(d.optString("RepeatDay", ""));
+        for (String dg : digits) {
+            String body = "x.DurationPolicy=1"
+                    + "&x.StartTime=" + enc(start)
+                    + "&x.EndTime=" + enc(end)
+                    + "&x.RepeatDay=" + dg;
+            if (!write("add.cgi?x=" + PC + ".Templates." + tidx + ".Duration&RequestFile=" + RF_TIME, body)) {
+                return Result.fail("El módem no respondió al guardar el horario (día " + dg + ").");
+            }
+        }
+        return Result.ok(new JSONObject());
+    }
+
+    /** Borra las filas Duration de un grupo (time_indices si viene, si no time_index). */
+    private boolean pcDeleteDurations(JSONObject d) {
+        JSONArray arr = d.optJSONArray("time_indices");
+        if (arr != null && arr.length() > 0) {
+            for (int i = 0; i < arr.length(); i++) {
+                String dn = arr.optString(i);
+                if (dn.length() == 0) continue;
+                String parent = dn.contains(".")
+                        ? dn.substring(0, dn.lastIndexOf('.')) : PC + ".Templates";
+                if (!write("del.cgi?x=" + parent + "&RequestFile=" + RF_TIME, dn + "=")) return false;
+            }
+            return true;
+        }
+        String dn = d.optString("time_index", "");
+        if (dn.length() == 0) return true;
+        String parent = dn.contains(".")
+                ? dn.substring(0, dn.lastIndexOf('.')) : PC + ".Templates";
+        return write("del.cgi?x=" + parent + "&RequestFile=" + RF_TIME, dn + "=");
+    }
+
+    /** Vincular un MAC con una plantilla: add.cgi con MACAddress,
+     * Description y TemplateInst; delete con del.cgi. */
+    private Result<JSONObject> pcMacTemplate(JSONObject d) {
+        String action = d.optString("action", "add");
+        if ("delete".equals(action)) {
+            String idx = d.optString("mac_template_index", "");
+            if (idx.length() == 0) return Result.fail("Falta el índice del vínculo.");
+            if (!write("del.cgi?x=" + PC + ".MAC&RequestFile=" + RF_MAC, idx + "=")) {
+                return Result.fail("El módem no respondió al quitar el vínculo.");
+            }
+            return Result.ok(new JSONObject());
+        }
+        if ("edit".equals(action)) {
+            String idx = d.optString("mac_template_index", "");
+            if (idx.length() > 0) {
+                write("del.cgi?x=" + PC + ".MAC&RequestFile=" + RF_MAC, idx + "=");
+            }
+        }
+        String mac = d.optString("MACAddress", "").toUpperCase();
+        String desc = d.optString("Description", "rp");
+        String tid = d.optString("TemplateInst", "");
+        if (mac.length() == 0 || tid.length() == 0) {
+            return Result.fail("Falta el MAC o la plantilla para vincular.");
+        }
+        if (!write("add.cgi?x=" + PC + ".MAC&RequestFile=" + RF_MAC,
+                "x.MACAddress=" + enc(mac) + "&x.Description=" + enc(desc)
+                        + "&x.TemplateInst=" + enc(tid))) {
+            return Result.fail("El módem no respondió al vincular el equipo.");
+        }
+        return Result.ok(new JSONObject());
+    }
+
+    /** "Mon,Tue" -> ["1","2"]; vacío o desconocido -> ["0"] (Todos). */
+    private static List<String> repeatDayToDigits(String days) {
+        List<String> out = new ArrayList<String>();
+        if (days != null) {
+            for (String p : days.split(",")) {
+                String t = p.trim();
+                String dg = null;
+                if ("Mon".equalsIgnoreCase(t)) dg = "1";
+                else if ("Tue".equalsIgnoreCase(t)) dg = "2";
+                else if ("Wed".equalsIgnoreCase(t)) dg = "3";
+                else if ("Thu".equalsIgnoreCase(t)) dg = "4";
+                else if ("Fri".equalsIgnoreCase(t)) dg = "5";
+                else if ("Sat".equalsIgnoreCase(t)) dg = "6";
+                else if ("Sun".equalsIgnoreCase(t)) dg = "7";
+                else if ("0".equals(t) || "Todos".equalsIgnoreCase(t)) dg = "0";
+                if (dg != null && !out.contains(dg)) out.add(dg);
+            }
+        }
+        if (out.isEmpty()) out.add("0");
+        if (out.contains("0")) {
+            out.clear();
+            out.add("0");
+        }
+        return out;
+    }
+
+    private static String dayDigitToName(String dg) {
+        if ("1".equals(dg)) return "Mon";
+        if ("2".equals(dg)) return "Tue";
+        if ("3".equals(dg)) return "Wed";
+        if ("4".equals(dg)) return "Thu";
+        if ("5".equals(dg)) return "Fri";
+        if ("6".equals(dg)) return "Sat";
+        if ("7".equals(dg)) return "Sun";
+        return "";
+    }
+
+    /** Estado del control parental. Lee parentalctrlinfo.asp y arma las
+     * plantillas (con "Name", "template_index" y "time") y los vínculos
+     * (con "MACAddress", "mac_template_index" y "TemplateInst") en el
+     * mismo formato que usaba la v1.0, para que ScheduleManager no cambie. */
+    public Result<PcState> getPcState() {
+        PcState st = new PcState();
+        Resp r = fetchPage(PC_INFO_PAGE);
+        if (r.code == -1) {
+            st.note = "Sin respuesta del módem al leer el control parental.";
+            return Result.ok(st);
+        }
+        if (r.body == null || isStub(r.body)) {
+            st.note = "El módem no entregó el control parental (sin sesión). Inicia sesión primero.";
+            return Result.ok(st);
+        }
+        if (!r.body.contains("ChildListArray") && !r.body.contains("TemplatesListArray")) {
+            st.note = "La página de control parental no trae ChildListArray ni "
+                    + "TemplatesListArray (otro formato de firmware).";
+            return Result.ok(st);
+        }
+        parseParental(r.body, st);
+        st.ready = true;
+        st.enabled = true;
+        if (st.templates.length() == 0 && st.binds.length() == 0) {
+            st.note = "Control parental leído: no hay plantillas ni equipos vinculados.";
+        }
         return Result.ok(st);
+    }
+
+    /** Parsea parentalctrlinfo.asp (igual que parseParental() en
+     * RouterState.kt): identifica constructores por el dominio
+     * (Templates.N, UrlFilter, Duration, MAC.N). */
+    private void parseParental(String body, PcState st) {
+        List<JSONObject> tmpls = new ArrayList<JSONObject>();
+        List<JSONObject> durs = new ArrayList<JSONObject>();
+        List<JSONObject> kids = new ArrayList<JSONObject>();
+        Pattern macPat = Pattern.compile("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$");
+        Pattern timePat = Pattern.compile("^\\d{1,2}:\\d{2}$");
+        Pattern digitPat = Pattern.compile("^\\d+$");
+        Pattern dayPat = Pattern.compile("^[0-7]$");
+        if (body == null) return;
+        for (String line : body.split("\n")) {
+            if (!line.contains("ChildListArray") && !line.contains("TemplatesListArray")) continue;
+            Matcher nm = Pattern.compile("new ([A-Za-z0-9_]+)\\(").matcher(line);
+            List<String> names = new ArrayList<String>();
+            while (nm.find()) {
+                if (!names.contains(nm.group(1))) names.add(nm.group(1));
+            }
+            for (String name : names) {
+                for (List<String> a : ctorArgs(line, name)) {
+                    if (a.isEmpty()) continue;
+                    String dom = a.get(0);
+                    List<String> rest = a.subList(1, a.size());
+                    try {
+                        if (dom.contains("ParentalCtrl.Templates.")
+                                && !dom.contains(".UrlFilter") && !dom.contains(".Duration")) {
+                            String id = dom.substring(dom.lastIndexOf('.') + 1);
+                            String tname = "";
+                            for (String s : rest) {
+                                if (s.trim().length() > 0 && !digitPat.matcher(s).matches()
+                                        && !s.contains("InternetGatewayDevice")) { tname = s; break; }
+                            }
+                            if (tname.length() == 0) tname = "Plantilla " + id;
+                            List<String> flags = new ArrayList<String>();
+                            for (String s : rest) if ("0".equals(s) || "1".equals(s)) flags.add(s);
+                            JSONObject t = new JSONObject();
+                            t.put("domain", dom);
+                            t.put("id", id);
+                            t.put("name", tname);
+                            t.put("urlFilterRight", flags.size() > 0 ? flags.get(0) : JSONObject.NULL);
+                            t.put("urlFilterPolicy", flags.size() > 1 ? flags.get(1) : JSONObject.NULL);
+                            t.put("durationRight", flags.size() > 2 ? flags.get(2) : JSONObject.NULL);
+                            t.put("durationPolicy", flags.size() > 3 ? flags.get(3) : JSONObject.NULL);
+                            tmpls.add(t);
+                        } else if (dom.contains(".UrlFilter.")) {
+                            // Se lee pero no se usa: la app solo maneja horarios.
+                        } else if (dom.contains(".Duration.")) {
+                            List<String> times = new ArrayList<String>();
+                            for (String s : rest) if (timePat.matcher(s).matches()) times.add(s);
+                            String day = "";
+                            for (String s : rest) if (dayPat.matcher(s).matches()) { day = s; break; }
+                            String policy = rest.isEmpty() ? "" : rest.get(rest.size() - 1);
+                            JSONObject du = new JSONObject();
+                            du.put("domain", dom);
+                            du.put("start", times.size() > 0 ? times.get(0) : "");
+                            du.put("end", times.size() > 1 ? times.get(1) : "");
+                            du.put("day", day);
+                            du.put("policy", policy);
+                            durs.add(du);
+                        } else if (dom.contains("ParentalCtrl.MAC.")) {
+                            String mac = "";
+                            for (String s : rest) if (macPat.matcher(s).matches()) { mac = s; break; }
+                            String desc = "";
+                            for (String s : rest) {
+                                if (s.trim().length() > 0 && !s.equals(mac)
+                                        && !s.contains("InternetGatewayDevice")
+                                        && !digitPat.matcher(s).matches()) { desc = s; break; }
+                            }
+                            String tid = "";
+                            for (int i = rest.size() - 1; i >= 0; i--) {
+                                if (digitPat.matcher(rest.get(i)).matches()) { tid = rest.get(i); break; }
+                            }
+                            JSONObject k = new JSONObject();
+                            k.put("domain", dom);
+                            k.put("mac", mac);
+                            k.put("desc", desc);
+                            k.put("templateId", tid);
+                            kids.add(k);
+                        }
+                    } catch (Exception e) {
+                        // nada
+                    }
+                }
+            }
+        }
+        try {
+            for (JSONObject t : tmpls) {
+                JSONObject tj = new JSONObject();
+                tj.put("Name", t.optString("name"));
+                tj.put("template_index", t.optString("id"));
+                String tdom = t.optString("domain");
+                JSONArray time = new JSONArray();
+                Map<String, JSONObject> groups = new LinkedHashMap<String, JSONObject>();
+                Map<String, List<String>> groupDays = new LinkedHashMap<String, List<String>>();
+                for (JSONObject du : durs) {
+                    if (!du.optString("domain").startsWith(tdom + ".Duration")) continue;
+                    String key = du.optString("start") + "|" + du.optString("end")
+                            + "|" + du.optString("policy");
+                    JSONObject g = groups.get(key);
+                    if (g == null) {
+                        g = new JSONObject();
+                        g.put("time_index", du.optString("domain"));
+                        g.put("time_indices", new JSONArray());
+                        g.put("StartTime", du.optString("start"));
+                        g.put("EndTime", du.optString("end"));
+                        g.put("DurationPolicy", du.optString("policy"));
+                        groups.put(key, g);
+                        groupDays.put(key, new ArrayList<String>());
+                    }
+                    ((JSONArray) g.get("time_indices")).put(du.optString("domain"));
+                    String dg = du.optString("day");
+                    List<String> dl = groupDays.get(key);
+                    if (dg.length() > 0 && !dl.contains(dg)) dl.add(dg);
+                }
+                for (Map.Entry<String, JSONObject> e : groups.entrySet()) {
+                    JSONObject g = e.getValue();
+                    g.put("RepeatDay", daysToNames(groupDays.get(e.getKey())));
+                    time.put(g);
+                }
+                tj.put("time", time);
+                st.templates.put(tj);
+            }
+            for (JSONObject k : kids) {
+                JSONObject b = new JSONObject();
+                b.put("MACAddress", k.optString("mac"));
+                b.put("mac_template_index", k.optString("domain"));
+                b.put("TemplateInst", k.optString("templateId"));
+                b.put("Description", k.optString("desc"));
+                st.binds.put(b);
+            }
+        } catch (Exception e) {
+            st.note = "Error al leer el control parental: " + e.getMessage();
+        }
+    }
+
+    /** ["1","2"] -> "Mon,Tue"; ["0"] -> todos los días. */
+    private static String daysToNames(List<String> digits) {
+        if (digits == null || digits.isEmpty()) return "";
+        if (digits.contains("0")) return "Mon,Tue,Wed,Thu,Fri,Sat,Sun";
+        String[] order = {"1", "2", "3", "4", "5", "6", "7"};
+        StringBuilder sb = new StringBuilder();
+        for (String o : order) {
+            if (digits.contains(o)) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(dayDigitToName(o));
+            }
+        }
+        return sb.toString();
     }
 
     // ------------------------------------------------------------ diagnóstico
 
-    /** Prueba la conexión y dice qué se pudo descubrir del router. No cambia nada. */
+    /** Prueba la conexión y dice qué páginas del Huawei responden.
+     * Sin sesión, casi todas devuelven la página "Waiting": primero hay
+     * que iniciar sesión en la app. No cambia nada. */
     public Result<String> diagnose() {
         StringBuilder sb = new StringBuilder();
-        sb.append("Router: ").append(BASE).append("\n\n");
+        sb.append("Router: ").append(BASE).append(" (Huawei HG8145V5V3, Telmex)\n\n");
         Resp root = request("", "GET", null, null);
-        sb.append("1. Página principal: ").append(root.code == -1 ? "sin respuesta" : "HTTP " + root.code).append("\n");
-        sb.append("   texto: ").append(preview(root.body, 300)).append("\n");
+        sb.append("1. Página principal (/): ").append(codeText(root)).append("\n");
+        sb.append("   texto: ").append(preview(root.body, 200)).append("\n");
         sb.append("   cookie: ").append(cookieName(root.setCookie)).append("\n");
-        List<String> res = findResources(root.body);
-        sb.append("   recursos en la página principal (").append(res.size()).append("):\n");
-        for (int i = 0; i < Math.min(res.size(), 20); i++) {
-            sb.append("   - ").append(res.get(i)).append("\n");
-        }
-        Resp login = request(LOGIN_PAGE, "GET", null, null);
-        sb.append("2. Login (").append(LOGIN_PAGE).append("): ")
-                .append(login.code == -1 ? "sin respuesta" : "HTTP " + login.code);
-        if (login.body != null) {
-            String action = findFormAction(login.body);
-            sb.append(" | formulario: ").append(action == null ? "no se encontró" : action);
-            sb.append(" | campos user_name/loginpp: ")
-                    .append(login.body.contains("user_name") && login.body.contains("loginpp") ? "sí" : "no");
-            sb.append(" | cookie: ").append(cookieName(login.setCookie));
+        Resp idx = request(INDEX_PAGE, "GET", null, null);
+        sb.append("2. Login (").append(INDEX_PAGE).append("): ").append(codeText(idx));
+        if (idx.body != null) {
+            sb.append(" | parece pantalla de login: ").append(isLoginPage(idx.body) ? "sí" : "no");
+            sb.append(" | página 'Waiting' (sin sesión): ").append(isStub(idx.body) ? "sí" : "no");
         }
         sb.append("\n");
-        sb.append("   texto login: ").append(preview(login.body, 300)).append("\n");
-        List<String> loginRes = findResources(login.body);
-        sb.append("   recursos en la página de login (").append(loginRes.size()).append("):\n");
-        for (int i = 0; i < Math.min(loginRes.size(), 10); i++) {
-            sb.append("   - ").append(loginRes.get(i)).append("\n");
-        }
-        sb.append("   JS del login (manejador del botón de entrar):\n");
-        int lscanned = 0;
-        for (String r : loginRes) {
-            if (lscanned >= 5) break;
-            if (!r.toLowerCase().endsWith(".js")) continue;
-            if (r.toLowerCase().contains("jquery")) continue;
-            lscanned++;
-            Resp js = request(resolve(BASE + "/" + LOGIN_PAGE, r), "GET", null, null);
-            String low = r.toLowerCase();
-            if (low.contains("login_inter.js")) {
-                // solo el manejador del login; xhr.js ya se leyó completo
-                sb.append("   - ").append(r).append(": HTTP ").append(js.code).append("\n");
-                if (js.body != null && js.body.length() > 0) {
-                    List<String> hits = scanJsN(js.body, new String[]{"login_btn", "click",
-                            "xhr.post", "ajaxmethod", "user_name", "loginpp", "sessionid",
-                            "function login", "dologin", "submit", "get_refresh"}, 40);
-                    for (String h : hits) sb.append("       ").append(h).append("\n");
-                    if (hits.isEmpty()) sb.append("       (sin menciones de login)\n");
-                }
-            } else if (low.contains("xhr.js")) {
-                sb.append("   - ").append(r).append(": HTTP ").append(js.code)
-                        .append(" (ya leído completo: endpoint ../cgi-bin/ajax)\n");
-            } else if (js.body != null && js.body.length() > 0) {
-                sb.append("   - ").append(r).append(": HTTP ").append(js.code).append("\n");
-                List<String> hits = scanJs(js.body, new String[]{"login", "user_name", "loginpp",
-                        "post", "action", ".cgi", "session", "password", "aes", "encrypt",
-                        "sessionid", "url", "open("});
-                for (String h : hits) sb.append("       ").append(h).append("\n");
-                if (hits.isEmpty()) sb.append("       (sin menciones de login)\n");
-            }
-        }
-        if (lscanned == 0) sb.append("   (no se encontraron archivos .js propios del login)\n");
-        Resp mac = request(MAC_PAGE, "GET", null, null);
-        sb.append("3. Filtro MAC (").append(MAC_PAGE).append("): ")
-                .append(mac.code == -1 ? "sin respuesta" : "HTTP " + mac.code);
-        if (mac.body != null) {
-            sb.append(" | tabla mac_filter_List: ").append(mac.body.contains("mac_filter_List") ? "sí" : "no");
-            sb.append(" | doSave: ").append(mac.body.contains("doSave") ? "sí" : "no");
-            sb.append(" | doDelete: ").append(mac.body.contains("doDelete") ? "sí" : "no");
-            String u = findJsUrl(mac.body, "doSave");
-            if (u != null) sb.append(" | URL doSave: ").append(u);
+        Result<String> tok = getToken();
+        sb.append("   token (POST ").append(TOKEN_PAGE).append("): ")
+                .append(tok.ok ? "sí, " + tok.data.length() + " caracteres" : "NO: " + tok.error)
+                .append("\n");
+        Resp dev = fetchPage(DEVICES_PAGE);
+        sb.append("3. Clientes WiFi (").append(DEVICES_PAGE).append("): ").append(codeText(dev));
+        if (dev.body != null) {
+            sb.append(" | 'Waiting': ").append(isStub(dev.body) ? "sí" : "no");
+            List<Models.ClientDevice> cl = parseDevices(dev.body);
+            sb.append(" | equipos USERDevice en línea: ").append(cl.size());
+            sb.append(" | WifiWorkingModes: ").append(dev.body.contains("WifiWorkingModes") ? "sí" : "no");
         }
         sb.append("\n");
-        Result<List<Models.ClientDevice>> cl = getClients();
-        sb.append("4. Clientes WiFi: ").append(cl.ok ? cl.data.size() + " encontrados" : cl.error).append("\n");
-        Resp pc = request(PC_PAGE, "GET", null, null);
-        sb.append("5. Control parental (").append(PC_PAGE).append("): ")
-                .append(pc.code == -1 ? "sin respuesta" : "HTTP " + pc.code);
-        sb.append(" | ruta XHR: /cgi-bin/ajax (igual que login y filtro MAC)");
+        Resp mf = fetchPage(MAC_PAGE);
+        sb.append("4. Filtro MAC (").append(MAC_PAGE).append("): ").append(codeText(mf));
+        if (mf.body != null) {
+            sb.append(" | 'Waiting': ").append(isStub(mf.body) ? "sí" : "no");
+            String line = lastLineWith(mf.body, "var MacFilter");
+            sb.append(" | reglas stMacFilter: ").append(ctorArgs(line, "stMacFilter").size());
+            Matcher en = Pattern.compile("enableFilter\\s*=\\s*'(\\d)'").matcher(mf.body);
+            if (en.find()) sb.append(" | enableFilter: ").append(en.group(1));
+            Matcher mo = Pattern.compile("\\bMode\\s*=\\s*'(\\d)'").matcher(mf.body);
+            if (mo.find()) {
+                sb.append(" | Mode: ").append(mo.group(1))
+                        .append(" (0=lista negra, 1=lista blanca)");
+            }
+        }
         sb.append("\n");
-        // La página principal carga su lógica desde archivos .js del propio
-        // router: ahí deben estar el POST de login y la ruta de clientes.
-        sb.append("\n6. Archivos JS del router (qué dicen sobre login/clientes):\n");
-        int scanned = 0;
-        for (String r : res) {
-            if (scanned >= 6) break;
-            if (!r.toLowerCase().endsWith(".js")) continue;
-            scanned++;
-            Resp js = request(resolve(BASE + "/", r), "GET", null, null);
-            sb.append("   - ").append(r).append(": HTTP ").append(js.code).append("\n");
-            if (js.body != null && js.body.length() > 0) {
-                List<String> hits = scanJs(js.body, new String[]{"login", "user_name", "loginpp",
-                        "doSave", "doDelete", "mac_filter", "parental", "client", "wlan",
-                        "inter.html", ".cgi", "action"});
-                for (String h : hits) sb.append("       ").append(h).append("\n");
-                if (hits.isEmpty()) sb.append("       (sin menciones de login/clientes)\n");
-            }
+        Resp pc = fetchPage(PC_INFO_PAGE);
+        sb.append("5. Control parental (").append(PC_INFO_PAGE).append("): ").append(codeText(pc));
+        if (pc.body != null) {
+            sb.append(" | 'Waiting': ").append(isStub(pc.body) ? "sí" : "no");
+            sb.append(" | ChildListArray: ").append(pc.body.contains("ChildListArray") ? "sí" : "no");
+            sb.append(" | TemplatesListArray: ").append(pc.body.contains("TemplatesListArray") ? "sí" : "no");
+            PcState st = new PcState();
+            parseParental(pc.body, st);
+            sb.append(" | plantillas: ").append(st.templates.length());
+            sb.append(" | equipos vinculados: ").append(st.binds.length());
         }
-        if (scanned == 0) sb.append("   (no se encontraron archivos .js)\n");
-        // ¿Qué devuelve la página principal? Sin sesión el router suele
-        // devolver la página de login en su lugar.
-        Resp mainPg = request(MAIN_PAGE, "GET", null, null);
-        sb.append("\n7. Página principal del router (").append(MAIN_PAGE).append("): HTTP ")
-                .append(mainPg.code).append("\n");
-        if (mainPg.body != null) {
-            sb.append("   texto: ").append(preview(mainPg.body, 300)).append("\n");
-            sb.append("   parece login: ").append(mainPg.body.contains("login_inter")
-                    || mainPg.body.contains("user_name") ? "sí" : "no");
-            sb.append(" | frames: ").append(mainPg.body.toLowerCase().contains("<frame") ? "sí" : "no");
-            sb.append(" | enlaces .html: ").append(findHrefs(mainPg.body).size()).append("\n");
-        }
-        // Recursos y JS de la página principal: ahí vive la lista de clientes.
-        Resp mainRes = request(MAIN_PAGE, "GET", null, null);
-        List<String> mainJs = findResources(mainRes.body);
-        sb.append("\n8. Recursos en main_inter.html (").append(mainJs.size()).append("):\n");
-        for (int i = 0; i < Math.min(mainJs.size(), 12); i++) {
-            sb.append("   - ").append(mainJs.get(i)).append("\n");
-        }
-        int mscanned = 0;
-        for (String r : mainJs) {
-            if (mscanned >= 4) break;
-            if (!r.toLowerCase().endsWith(".js")) continue;
-            if (r.toLowerCase().contains("jquery")) continue;
-            mscanned++;
-            Resp js = request(resolve(BASE + "/" + MAIN_PAGE, r), "GET", null, null);
-            sb.append("   - ").append(r).append(": HTTP ").append(js.code).append("\n");
-            if (js.body != null && js.body.length() > 0) {
-                List<String> hits = scanJsN(js.body, new String[]{"client", "wlan", "station",
-                        "assoc", "get_", "xhr", "post", "cgi", "url", "session", "mac"}, 20);
-                for (String h : hits) sb.append("       ").append(h).append("\n");
-                if (hits.isEmpty()) sb.append("       (sin menciones de clientes)\n");
-            }
-        }
-        if (mscanned == 0) sb.append("   (no se encontraron archivos .js propios en main)\n");
-        // Recursos y JS del filtro MAC: ahí vive doSave/doDelete.
-        Resp macRes = request(MAC_PAGE, "GET", null, null);
-        List<String> macJs = findResources(macRes.body);
-        sb.append("\n9. Recursos en mac_filter_inter.html (").append(macJs.size()).append("):\n");
-        for (int i = 0; i < Math.min(macJs.size(), 12); i++) {
-            sb.append("   - ").append(macJs.get(i)).append("\n");
-        }
-        int cscanned = 0;
-        for (String r : macJs) {
-            if (cscanned >= 4) break;
-            if (!r.toLowerCase().endsWith(".js")) continue;
-            if (r.toLowerCase().contains("jquery")) continue;
-            cscanned++;
-            Resp js = request(resolve(BASE + "/" + MAC_PAGE, r), "GET", null, null);
-            sb.append("   - ").append(r).append(": HTTP ").append(js.code).append("\n");
-            if (js.body != null && js.body.length() > 0) {
-                List<String> hits = scanJsN(js.body, new String[]{"dosave", "dodelete", "mac_filter",
-                        "xhr", "post", "get_", "cgi", "url", "session", "set_", "delete",
-                        "set_ipv4", "add", "del", "save", "remove"}, 40);
-                for (String h : hits) sb.append("       ").append(h).append("\n");
-                if (hits.isEmpty()) sb.append("       (sin menciones de filtro MAC)\n");
-            }
-        }
-        if (cscanned == 0) sb.append("   (no se encontraron archivos .js propios en filtro MAC)\n");
-        // Operador, modelo y sessionid: GETs seguros al CGI (no cambian nada).
-        sb.append("\n10. Datos del router por CGI (cgi-bin/ajax):\n");
-        Result<JSONObject> op = xhrGet("get_operator", null);
-        sb.append("   - get_operator: ").append(op.ok ? preview(op.data.toString(), 200) : op.error).append("\n");
-        Result<JSONObject> dn = xhrGet("get_device_name", null);
-        sb.append("   - get_device_name: ").append(dn.ok ? preview(dn.data.toString(), 200) : dn.error).append("\n");
-        Result<JSONObject> sid = xhrGet("get_refresh_sessionid", null);
-        sb.append("   - get_refresh_sessionid: ").append(sid.ok
-                ? (sid.data.has("sessionid") ? "sí, devolvió sessionid" : preview(sid.data.toString(), 200))
-                : sid.error).append("\n");
-        // aes.js: cómo se genera la clave aleatoria y cómo cifra encrypt().
-        sb.append("\n11. aes.js (cómo cifra fhencrypt):\n");
-        Resp aes = request(resolve(BASE + "/" + LOGIN_PAGE, "../js/aes.js"), "GET", null, null);
-        sb.append("   - ../js/aes.js: HTTP ").append(aes.code);
-        if (aes.body != null) {
-            sb.append(" (").append(aes.body.length()).append(" caracteres)\n");
-            sb.append("   --- acs_random ---\n").append(window(aes.body, "acs_random", 300, 2500)).append("\n");
-            sb.append("   --- get_acs_random ---\n").append(window(aes.body, "get_acs_random", 300, 2000)).append("\n");
-            sb.append("   --- function encrypt ---\n").append(window(aes.body, "function encrypt", 300, 2000)).append("\n");
-            sb.append("   --- AES.encrypt ---\n").append(window(aes.body, "AES.encrypt", 300, 1500)).append("\n");
-        } else {
+        sb.append("\n");
+        sb.append("6. Páginas del panel (sin sesión devuelven 'Waiting'):\n");
+        String[] pages = {RF_TEMPLATE, RF_TIME, RF_MAC, RF_URL, WLAN_PAGE, WLAN_MF_PAGE};
+        for (String pg : pages) {
+            Resp p = fetchPage(pg);
+            sb.append("   - ").append(pg).append(": ").append(codeText(p));
+            if (p.body != null && isStub(p.body)) sb.append(" (Waiting)");
             sb.append("\n");
         }
-        // Páginas de clientes WiFi: wifi_list_inter.html y dhcp_user_list_inter.html.
-        sb.append("\n12. Páginas de clientes WiFi:\n");
-        String[] clientPages = {"html/wifi_list_inter.html", "html/dhcp_user_list_inter.html"};
-        for (String pg : clientPages) {
-            Resp p = request(pg, "GET", null, null);
-            sb.append("   - ").append(pg).append(": HTTP ").append(p.code).append("\n");
-            List<String> cres = findResources(p.body);
-            for (int i = 0; i < Math.min(cres.size(), 8); i++) sb.append("       ").append(cres.get(i)).append("\n");
-            int csc = 0;
-            for (String r : cres) {
-                if (csc >= 3) break;
-                if (!r.toLowerCase().endsWith(".js")) continue;
-                if (r.toLowerCase().contains("jquery")) continue;
-                csc++;
-                Resp js = request(resolve(BASE + "/" + pg, r), "GET", null, null);
-                sb.append("       * ").append(r).append(": HTTP ").append(js.code).append("\n");
-                if (js.body != null && js.body.length() > 0) {
-                    List<String> hits = scanJsN(js.body, new String[]{"get_", "client", "wlan", "wifi",
-                            "station", "assoc", "mac", "xhr", "post", "list", "host"}, 12);
-                    for (String h : hits) sb.append("         ").append(h).append("\n");
-                    if (hits.isEmpty()) sb.append("         (sin menciones de clientes)\n");
-                }
-            }
-        }
-        // JS del control parental: métodos set_/get_parental_*.
-        sb.append("\n13. JS de control parental:\n");
-        Resp pcRes = request(PC_PAGE, "GET", null, null);
-        List<String> pcJs = findResources(pcRes.body);
-        for (int i = 0; i < Math.min(pcJs.size(), 8); i++) sb.append("   - ").append(pcJs.get(i)).append("\n");
-        int psc = 0;
-        for (String r : pcJs) {
-            if (psc >= 3) break;
-            if (!r.toLowerCase().endsWith(".js")) continue;
-            if (r.toLowerCase().contains("jquery")) continue;
-            psc++;
-            Resp js = request(resolve(BASE + "/" + PC_PAGE, r), "GET", null, null);
-            sb.append("   * ").append(r).append(": HTTP ").append(js.code).append("\n");
-            if (js.body != null && js.body.length() > 0) {
-                List<String> hits = scanJsN(js.body, new String[]{"parental", "set_", "get_", "xhr",
-                        "post", "template", "mac"}, 12);
-                for (String h : hits) sb.append("       ").append(h).append("\n");
-                if (hits.isEmpty()) sb.append("       (sin menciones de parental)\n");
-            }
-        }
-        sb.append("\n14. mac_filter_inter.js (ventana alrededor de doSave/set_ipv4):\n");
-        Resp mfJs = request(resolve(BASE + "/" + MAC_PAGE, "../js/mac_filter_inter.js"), "GET", null, null);
-        sb.append("   - ../js/mac_filter_inter.js: HTTP ").append(mfJs.code);
-        if (mfJs.body != null) {
-            sb.append(" (").append(mfJs.body.length()).append(" caracteres)\n");
-            sb.append("   --- doSave ---\n").append(window(mfJs.body, "doSave", 200, 1800)).append("\n");
-            sb.append("   --- set_ipv4 ---\n").append(window(mfJs.body, "set_ipv4", 200, 1800)).append("\n");
-            sb.append("   --- doDelete ---\n").append(window(mfJs.body, "doDelete", 200, 1200)).append("\n");
-        } else {
-            sb.append("\n");
-        }
-        sb.append("\n15. Clientes por CGI (forma de los datos):\n");
-        Result<JSONObject> ls = xhrGet("get_lan_status", null);
-        sb.append("   - get_lan_status: ").append(ls.ok ? preview(ls.data.toString(), 600) : ls.error).append("\n");
-        Result<JSONObject> li = xhrGet("get_ipv4_lan_info", null);
-        sb.append("   - get_ipv4_lan_info: ").append(li.ok ? preview(li.data.toString(), 600) : li.error).append("\n");
-        sb.append("\n16. parental_control_inter.js (ventana set_parental/doSave):\n");
-        Resp pcJs2 = request(resolve(BASE + "/" + PC_PAGE, "../js/parental_control_inter.js"), "GET", null, null);
-        sb.append("   - ../js/parental_control_inter.js: HTTP ").append(pcJs2.code);
-        if (pcJs2.body != null) {
-            sb.append(" (").append(pcJs2.body.length()).append(" caracteres)\n");
-            sb.append("   --- set_parental ---\n").append(window(pcJs2.body, "set_parental", 200, 2000)).append("\n");
-            sb.append("   --- doSave ---\n").append(window(pcJs2.body, "doSave", 200, 1500)).append("\n");
-        } else {
-            sb.append("\n");
-        }
-        sb.append("\n17. Prueba de cifrado y cola de doSave:\n");
-        Result<String> tst = fhencryptSelfTest();
-        sb.append("   - fhencrypt('test'): ").append(tst.ok ? tst.data : tst.error).append("\n");
-        Resp mfJs2 = request(resolve(BASE + "/" + MAC_PAGE, "../js/mac_filter_inter.js"), "GET", null, null);
-        sb.append("   --- TimeLimit (cola de doSave) ---\n");
-        sb.append(mfJs2.body == null ? "   (sin respuesta)"
-                : window(mfJs2.body, "TimeLimit", 200, 2000)).append("\n");
-        sb.append("\n18. Estado del filtro MAC y campos exactos de doSave:\n");
-        Result<JSONObject> mf = xhrGet("get_ipv4_mac_filter_info", null);
-        sb.append("   - get_ipv4_mac_filter_info: ")
-                .append(mf.ok ? preview(mf.data.toString(), 500) : mf.error).append("\n");
-        sb.append("   --- postdata.TimeStart (campos de doSave) ---\n");
-        sb.append(mfJs2.body == null ? "   (sin respuesta)"
-                : window(mfJs2.body, "postdata.TimeStart", 200, 2000)).append("\n");
-        sb.append("   --- mac_enable (opciones del selector en la página) ---\n");
-        Resp macPg = request(MAC_PAGE, "GET", null, null);
-        sb.append(macPg.body == null ? "   (sin respuesta)"
-                : window(macPg.body, "mac_enable", 100, 800)).append("\n");
-        sb.append("\n19. Control parental por CGI (métodos de lectura):\n");
-        for (String m : new String[]{"get_parental_control_info", "get_lan_mac_info",
-                "get_parental_mac_template_info"}) {
-            Result<JSONObject> pr = xhrGet(m, null);
-            sb.append("   - ").append(m).append(": ")
-                    .append(pr.ok ? preview(pr.data.toString(), 300) : pr.error).append("\n");
-        }
-        sb.append("\nSi algo dice 'no se encontró' o 'sin respuesta', esa ruta hay que "
-                + "confirmarla en la red de tu casa y corregirla en RouterClient.java.");
-        // Diagnóstico corto para la sonda de control parental: solo el resumen
-        // y las secciones 13 (JS parental), 16 (set_parental/doSave) y 19
-        // (lecturas por CGI), para que quepa en un solo pegado.
-        String full = sb.toString();
-        int i13 = full.indexOf("\n13. ");
-        int i16 = full.indexOf("\n16. ");
-        int i19 = full.indexOf("\n19. ");
-        if (i13 < 0 || i16 < 0 || i19 < 0) return Result.ok(full);
-        String head = "Router: " + BASE + "\n";
-        int i3 = full.indexOf("3. Filtro MAC");
-        if (i3 >= 0) head += full.substring(i3, full.indexOf("\n", i3) + 1);
-        int i4 = full.indexOf("4. Clientes WiFi");
-        if (i4 >= 0) head += full.substring(i4, full.indexOf("\n", i4) + 1);
-        int i5 = full.indexOf("5. Control parental");
-        if (i5 >= 0) head += full.substring(i5, full.indexOf("\n", i5) + 1);
-        String s13 = full.substring(i13, full.indexOf("\n14. ", i13));
-        String s16 = full.substring(i16, full.indexOf("\n17. ", i16));
-        String s19 = full.substring(i19, full.indexOf("\nSi algo dice", i19));
-        return Result.ok(head + s13 + s16 + s19);
-    }
-
-    /** Ventana de texto alrededor de la primera aparición de needle, o aviso si no aparece. */
-    private static String window(String body, String needle, int before, int after) {
-        int i = body.indexOf(needle);
-        if (i < 0) return "   (no aparece '" + needle + "')";
-        int s = Math.max(0, i - before);
-        int e = Math.min(body.length(), i + needle.length() + after);
-        return (s > 0 ? "..." : "") + body.substring(s, e) + (e < body.length() ? "..." : "");
+        sb.append("7. Sesión ahora: ")
+                .append(hasValidSession() ? "válida" : "no válida (inicia sesión primero)")
+                .append("\n");
+        sb.append("\nSin sesión, el módem devuelve la página 'Waiting' en casi todo: ")
+                .append("primero inicia sesión en la app y vuelve a probar. Si alguna ")
+                .append("página dice 'sin respuesta' o 'no se encontró', esa ruta hay que ")
+                .append("confirmarla en la red de tu casa y corregirla en RouterClient.java.");
+        return Result.ok(sb.toString());
     }
 }
